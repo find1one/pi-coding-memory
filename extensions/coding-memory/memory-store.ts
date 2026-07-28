@@ -1,0 +1,1580 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { DEFAULT_TOKEN_BUDGET, isMemoryTokenBudget, type MemoryTokenBudget } from "./retrieval.ts";
+
+export const MEMORY_TYPES = [
+	"general",
+	"architecture_decision",
+	"technical_constraint",
+	"failure",
+	"project_state",
+	"workflow",
+] as const;
+
+export const MEMORY_STATUSES = ["active", "disabled", "superseded"] as const;
+
+export type MemoryType = (typeof MEMORY_TYPES)[number];
+export type MemoryStatus = (typeof MEMORY_STATUSES)[number];
+export type MemoryScope = "project" | "global";
+export type CandidateAction = "create" | "supersede";
+export type ExtractionRunStatus = "gated" | "skipped" | "running" | "completed" | "failed" | "cancelled";
+export type MemoryGenerationMode = "manual" | "inline";
+export type CaptureRunStatus = "completed" | "missing" | "invalid" | "truncated";
+
+export interface MemoryRecord {
+	id: string;
+	type: MemoryType;
+	content: string;
+	status: MemoryStatus;
+	pinned: boolean;
+	repositoryPath: string;
+	branch?: string;
+	sourceSessionId?: string;
+	sourceEntryId?: string;
+	createdBy: "user";
+	createdAt: string;
+	updatedAt: string;
+	supersedesId?: string;
+	keywords: string[];
+	scope: MemoryScope;
+}
+
+export interface MemorySource {
+	sessionId?: string;
+	entryId?: string;
+}
+
+export interface AddMemoryInput {
+	type: MemoryType;
+	content: string;
+	branch?: string;
+	source: MemorySource;
+	supersedesId?: string;
+}
+
+export interface FtsMatch {
+	memoryId: string;
+	rank: number;
+	scope: MemoryScope;
+}
+
+export interface InjectionItemInput {
+	memory: MemoryRecord;
+	position: number;
+	score: number;
+	reasons: string[];
+	estimatedTokens: number;
+}
+
+export interface InjectionAuditInput {
+	sessionId: string;
+	sessionEntryId?: string;
+	promptExcerpt: string;
+	tokenBudget: number;
+	estimatedTokens: number;
+	candidateCount: number;
+	omittedCount: number;
+	items: InjectionItemInput[];
+}
+
+export interface MemoryUsage {
+	memoryId: string;
+	lastUsedAt: string;
+	usedInSession: boolean;
+}
+
+export interface MemoryCandidate {
+	id: string;
+	extractionRunId: string;
+	proposedType: MemoryType;
+	proposedScope: MemoryScope;
+	proposedAction: CandidateAction;
+	targetMemoryId?: string;
+	content: string;
+	normalizedFingerprint: string;
+	confidence: number;
+	rationale: string;
+	sourceSessionId: string;
+	sourceEntryId?: string;
+	sourceExcerpt: string;
+	relatedMemoryId?: string;
+	similarity?: number;
+	status: "pending" | "accepted";
+	createdAt: string;
+	updatedAt: string;
+	expiresAt: string;
+	acceptedMemoryId?: string;
+	generationMode: MemoryGenerationMode;
+	sourceResponseTimestamp?: number;
+	sourceResponseFingerprint?: string;
+	occurrences: MemoryCandidateOccurrence[];
+}
+
+export interface MemoryCandidateOccurrence {
+	id: string;
+	candidateId: string;
+	extractionRunId: string;
+	sourceSessionId: string;
+	sourceEntryId?: string;
+	sourceExcerpt: string;
+	sourceResponseTimestamp?: number;
+	sourceResponseFingerprint?: string;
+	createdAt: string;
+	expiresAt: string;
+}
+
+export interface MemoryRecoveryOperation {
+	id: string;
+	operationType: "accept_global_candidate" | "move_memory";
+	state: "pending" | "resolved";
+	sourceScope: MemoryScope;
+	sourceId: string;
+	destinationScope: MemoryScope;
+	destinationId?: string;
+	steps: string[];
+	errorMessage: string;
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface AddMemoryCandidateInput {
+	proposedType: MemoryType;
+	proposedScope: MemoryScope;
+	proposedAction: CandidateAction;
+	targetMemoryId?: string;
+	content: string;
+	normalizedFingerprint: string;
+	confidence: number;
+	rationale: string;
+	sourceSessionId: string;
+	sourceEntryId?: string;
+	sourceExcerpt: string;
+	relatedMemoryId?: string;
+	similarity?: number;
+	expiresAt: string;
+	generationMode?: MemoryGenerationMode;
+	sourceResponseTimestamp?: number;
+	sourceResponseFingerprint?: string;
+}
+
+export interface ExtractionRun {
+	id: string;
+	sessionId: string;
+	sourceEntryId?: string;
+	turnFingerprint: string;
+	gateScore: number;
+	gateReasons: string[];
+	status: ExtractionRunStatus;
+	modelProvider?: string;
+	modelId?: string;
+	inputCharacters: number;
+	outputCharacters: number;
+	candidateCount: number;
+	errorMessage?: string;
+	createdAt: string;
+	completedAt?: string;
+	generationMode: MemoryGenerationMode;
+	captureStatus?: CaptureRunStatus;
+	sourceResponseTimestamp?: number;
+	sourceResponseFingerprint?: string;
+}
+
+export interface StartExtractionRunInput {
+	sessionId: string;
+	sourceEntryId?: string;
+	turnFingerprint: string;
+	gateScore: number;
+	gateReasons: string[];
+	status: Extract<ExtractionRunStatus, "gated" | "running" | "skipped">;
+	modelProvider?: string;
+	modelId?: string;
+	inputCharacters?: number;
+	errorMessage?: string;
+	generationMode?: MemoryGenerationMode;
+	captureStatus?: CaptureRunStatus;
+	sourceResponseTimestamp?: number;
+	sourceResponseFingerprint?: string;
+}
+
+export interface FinishExtractionRunInput {
+	status: Extract<ExtractionRunStatus, "completed" | "failed" | "cancelled" | "skipped">;
+	outputCharacters?: number;
+	candidateCount?: number;
+	errorMessage?: string;
+}
+
+interface MemoryRow {
+	id: string;
+	type: MemoryType;
+	content: string;
+	status: MemoryStatus;
+	pinned: number;
+	repository_path: string;
+	branch: string | null;
+	source_session_id: string | null;
+	source_entry_id: string | null;
+	created_by: "user";
+	created_at: string;
+	updated_at: string;
+	supersedes_id: string | null;
+}
+
+interface KeywordRow {
+	keyword: string;
+}
+
+interface FtsRow {
+	memory_id: string;
+	rank: number;
+}
+
+interface MemoryCandidateRow {
+	id: string;
+	extraction_run_id: string;
+	proposed_type: MemoryType;
+	proposed_scope: MemoryScope;
+	proposed_action: CandidateAction;
+	target_memory_id: string | null;
+	content: string;
+	normalized_fingerprint: string;
+	confidence: number;
+	rationale: string;
+	source_session_id: string;
+	source_entry_id: string | null;
+	source_excerpt: string;
+	related_memory_id: string | null;
+	similarity: number | null;
+	status: "pending" | "accepted";
+	created_at: string;
+	updated_at: string;
+	expires_at: string;
+	accepted_memory_id: string | null;
+	generation_mode: MemoryGenerationMode;
+	source_response_timestamp: number | null;
+	source_response_fingerprint: string | null;
+}
+
+interface ExtractionRunRow {
+	id: string;
+	session_id: string;
+	source_entry_id: string | null;
+	turn_fingerprint: string;
+	gate_score: number;
+	gate_reasons_json: string;
+	status: ExtractionRunStatus;
+	model_provider: string | null;
+	model_id: string | null;
+	input_characters: number;
+	output_characters: number;
+	candidate_count: number;
+	error_message: string | null;
+	created_at: string;
+	completed_at: string | null;
+	generation_mode: MemoryGenerationMode;
+	capture_status: CaptureRunStatus | null;
+	source_response_timestamp: number | null;
+	source_response_fingerprint: string | null;
+}
+
+interface MemoryCandidateOccurrenceRow {
+	id: string;
+	candidate_id: string;
+	extraction_run_id: string;
+	source_session_id: string;
+	source_entry_id: string | null;
+	source_excerpt: string;
+	source_response_timestamp: number | null;
+	source_response_fingerprint: string | null;
+	created_at: string;
+	expires_at: string;
+}
+
+interface MemoryRecoveryOperationRow {
+	id: string;
+	operation_type: MemoryRecoveryOperation["operationType"];
+	state: MemoryRecoveryOperation["state"];
+	source_scope: MemoryScope;
+	source_id: string;
+	destination_scope: MemoryScope;
+	destination_id: string | null;
+	steps_json: string;
+	error_message: string;
+	created_at: string;
+	updated_at: string;
+}
+
+export interface MemoryStoreOptions {
+	databasePath?: string;
+	now?: () => Date;
+	createId?: (prefix: "mem" | "inj" | "ext" | "cand" | "occ" | "rec" | "rev") => string;
+	scope?: MemoryScope;
+}
+
+const SCHEMA_VERSION = 6;
+
+function normalizeContent(content: string): string {
+	const normalized = content.trim();
+	if (!normalized) throw new Error("Memory content must not be empty");
+	return normalized;
+}
+
+function normalizeKeywords(keywords: string[]): string[] {
+	return [...new Set(keywords.map((keyword) => keyword.trim()).filter(Boolean))].sort((left, right) =>
+		left.localeCompare(right),
+	);
+}
+
+export function isMemoryType(value: string): value is MemoryType {
+	return MEMORY_TYPES.includes(value as MemoryType);
+}
+
+export function isMemoryStatus(value: string): value is MemoryStatus {
+	return MEMORY_STATUSES.includes(value as MemoryStatus);
+}
+
+export class MemoryStore {
+	private readonly db: DatabaseSync;
+	private readonly repositoryPath: string;
+	private readonly now: () => Date;
+	private readonly createId: (prefix: "mem" | "inj" | "ext" | "cand" | "occ" | "rec" | "rev") => string;
+	readonly scope: MemoryScope;
+	private closed = false;
+
+	constructor(repositoryPath: string, options: MemoryStoreOptions = {}) {
+		this.repositoryPath = resolve(repositoryPath);
+		this.now = options.now ?? (() => new Date());
+		this.createId = options.createId ?? ((prefix) => `${prefix}_${randomUUID()}`);
+		this.scope = options.scope ?? "project";
+		const databasePath = options.databasePath ?? resolve(this.repositoryPath, ".pi", "memory", "memory.sqlite3");
+		if (databasePath !== ":memory:") mkdirSync(dirname(databasePath), { recursive: true });
+		this.db = new DatabaseSync(databasePath);
+		try {
+			this.initialize();
+		} catch (error) {
+			this.db.close();
+			this.closed = true;
+			throw error;
+		}
+	}
+
+	private initialize(): void {
+		const versionRow = this.db.prepare("PRAGMA user_version").get() as { user_version: number };
+		if (versionRow.user_version > SCHEMA_VERSION) {
+			throw new Error(
+				`Memory database schema ${versionRow.user_version} is newer than supported schema ${SCHEMA_VERSION}`,
+			);
+		}
+		this.db.exec("PRAGMA journal_mode = WAL");
+		this.db.exec("PRAGMA foreign_keys = ON");
+		this.db.exec("PRAGMA busy_timeout = 3000");
+		if (versionRow.user_version === 0) this.migrateToVersionOne();
+		if (versionRow.user_version < 2) this.migrateToVersionTwo();
+		if (versionRow.user_version < 3) this.migrateToVersionThree();
+		if (versionRow.user_version < 4) this.migrateToVersionFour();
+		if (versionRow.user_version < 5) this.migrateToVersionFive();
+		if (versionRow.user_version < 6) this.migrateToVersionSix();
+	}
+
+	private migrateToVersionOne(): void {
+		this.withTransaction(() => {
+			this.db.exec(`
+				CREATE TABLE memories (
+					id TEXT PRIMARY KEY,
+					type TEXT NOT NULL CHECK (type IN (
+						'architecture_decision', 'technical_constraint', 'failure', 'project_state', 'workflow'
+					)),
+					content TEXT NOT NULL CHECK (length(trim(content)) > 0),
+					status TEXT NOT NULL CHECK (status IN ('active', 'disabled', 'superseded')),
+					pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+					repository_path TEXT NOT NULL,
+					branch TEXT,
+					source_session_id TEXT,
+					source_entry_id TEXT,
+					created_by TEXT NOT NULL CHECK (created_by = 'user'),
+					created_at TEXT NOT NULL,
+					updated_at TEXT NOT NULL,
+					supersedes_id TEXT REFERENCES memories(id) ON DELETE SET NULL
+				);
+				CREATE INDEX memories_scope_status ON memories(repository_path, branch, status);
+				CREATE TABLE memory_keywords (
+					memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+					keyword TEXT NOT NULL,
+					PRIMARY KEY (memory_id, keyword)
+				);
+				CREATE VIRTUAL TABLE memory_fts USING fts5(
+					memory_id UNINDEXED,
+					content,
+					keywords,
+					tokenize='trigram'
+				);
+				CREATE TABLE injections (
+					id TEXT PRIMARY KEY,
+					session_id TEXT NOT NULL,
+					session_entry_id TEXT,
+					prompt_excerpt TEXT NOT NULL,
+					token_budget INTEGER NOT NULL,
+					estimated_tokens INTEGER NOT NULL,
+					candidate_count INTEGER NOT NULL,
+					injected_count INTEGER NOT NULL,
+					omitted_count INTEGER NOT NULL,
+					created_at TEXT NOT NULL
+				);
+				CREATE TABLE injection_items (
+					injection_id TEXT NOT NULL REFERENCES injections(id) ON DELETE CASCADE,
+					memory_id_snapshot TEXT NOT NULL,
+					position INTEGER NOT NULL,
+					score REAL NOT NULL,
+					reasons_json TEXT NOT NULL,
+					estimated_tokens INTEGER NOT NULL,
+					type_snapshot TEXT NOT NULL,
+					content_snapshot TEXT NOT NULL,
+					keywords_snapshot TEXT NOT NULL,
+					PRIMARY KEY (injection_id, position)
+				);
+				PRAGMA user_version = 1;
+			`);
+		});
+	}
+
+	private migrateToVersionTwo(): void {
+		this.db.exec("PRAGMA foreign_keys = OFF");
+		try {
+			this.withTransaction(() => {
+				this.db.exec(`
+					ALTER TABLE memory_keywords RENAME TO memory_keywords_v1;
+					ALTER TABLE memories RENAME TO memories_v1;
+					DROP INDEX IF EXISTS memories_scope_status;
+
+					CREATE TABLE memories (
+						id TEXT PRIMARY KEY,
+						type TEXT NOT NULL CHECK (type IN (
+							'general', 'architecture_decision', 'technical_constraint', 'failure',
+							'project_state', 'workflow'
+						)),
+						content TEXT NOT NULL CHECK (length(trim(content)) > 0),
+						status TEXT NOT NULL CHECK (status IN ('active', 'disabled', 'superseded')),
+						pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+						repository_path TEXT NOT NULL,
+						branch TEXT,
+						source_session_id TEXT,
+						source_entry_id TEXT,
+						created_by TEXT NOT NULL CHECK (created_by = 'user'),
+						created_at TEXT NOT NULL,
+						updated_at TEXT NOT NULL,
+						supersedes_id TEXT REFERENCES memories(id) ON DELETE SET NULL
+					);
+
+					INSERT INTO memories SELECT * FROM memories_v1;
+
+					CREATE TABLE memory_keywords (
+						memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+						keyword TEXT NOT NULL,
+						PRIMARY KEY (memory_id, keyword)
+					);
+
+					INSERT INTO memory_keywords SELECT * FROM memory_keywords_v1;
+					DROP TABLE memory_keywords_v1;
+					DROP TABLE memories_v1;
+					CREATE INDEX memories_scope_status ON memories(repository_path, branch, status);
+					ALTER TABLE injection_items ADD COLUMN scope_snapshot TEXT NOT NULL DEFAULT 'project'
+						CHECK (scope_snapshot IN ('project', 'global'));
+				`);
+				const violations = this.db.prepare("PRAGMA foreign_key_check").all();
+				if (violations.length > 0) throw new Error("Memory database migration failed foreign-key validation");
+				this.db.exec("PRAGMA user_version = 2");
+			});
+		} finally {
+			this.db.exec("PRAGMA foreign_keys = ON");
+		}
+	}
+
+	private migrateToVersionThree(): void {
+		this.withTransaction(() => {
+			this.db.exec(`
+				CREATE TABLE memory_extraction_runs (
+					id TEXT PRIMARY KEY,
+					session_id TEXT NOT NULL,
+					source_entry_id TEXT,
+					turn_fingerprint TEXT NOT NULL UNIQUE,
+					gate_score INTEGER NOT NULL,
+					gate_reasons_json TEXT NOT NULL,
+					status TEXT NOT NULL CHECK (status IN (
+						'gated', 'skipped', 'running', 'completed', 'failed', 'cancelled'
+					)),
+					model_provider TEXT,
+					model_id TEXT,
+					input_characters INTEGER NOT NULL DEFAULT 0,
+					output_characters INTEGER NOT NULL DEFAULT 0,
+					candidate_count INTEGER NOT NULL DEFAULT 0,
+					error_message TEXT,
+					created_at TEXT NOT NULL,
+					completed_at TEXT
+				);
+
+				CREATE TABLE memory_candidates (
+					id TEXT PRIMARY KEY,
+					extraction_run_id TEXT NOT NULL REFERENCES memory_extraction_runs(id) ON DELETE CASCADE,
+					proposed_type TEXT NOT NULL CHECK (proposed_type IN (
+						'general', 'architecture_decision', 'technical_constraint', 'failure',
+						'project_state', 'workflow'
+					)),
+					proposed_scope TEXT NOT NULL CHECK (proposed_scope IN ('project', 'global')),
+					proposed_action TEXT NOT NULL CHECK (proposed_action IN ('create', 'supersede')),
+					target_memory_id TEXT,
+					content TEXT NOT NULL CHECK (length(trim(content)) > 0),
+					normalized_fingerprint TEXT NOT NULL,
+					confidence REAL NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
+					rationale TEXT NOT NULL,
+					source_session_id TEXT NOT NULL,
+					source_entry_id TEXT,
+					source_excerpt TEXT NOT NULL,
+					related_memory_id TEXT,
+					similarity REAL CHECK (similarity IS NULL OR (similarity >= 0 AND similarity <= 1)),
+					status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted')),
+					created_at TEXT NOT NULL,
+					updated_at TEXT NOT NULL,
+					expires_at TEXT NOT NULL,
+					accepted_memory_id TEXT
+				);
+				CREATE INDEX memory_candidates_status_created ON memory_candidates(status, created_at);
+				CREATE INDEX memory_candidates_fingerprint ON memory_candidates(normalized_fingerprint, status);
+
+				CREATE TABLE memory_candidate_reviews (
+					id TEXT PRIMARY KEY,
+					candidate_id TEXT NOT NULL,
+					extraction_run_id TEXT NOT NULL REFERENCES memory_extraction_runs(id) ON DELETE CASCADE,
+					outcome TEXT NOT NULL CHECK (outcome IN ('accepted', 'rejected', 'expired')),
+					reason TEXT,
+					accepted_memory_id TEXT,
+					created_at TEXT NOT NULL
+				);
+
+				CREATE TABLE memory_settings (
+					key TEXT PRIMARY KEY,
+					value TEXT NOT NULL,
+					updated_at TEXT NOT NULL
+				);
+
+				INSERT INTO memory_settings (key, value, updated_at) VALUES
+					('auto_extract', 'true', datetime('now')),
+					('candidate_ttl_days', '7', datetime('now')),
+					('gate_threshold', '3', datetime('now'));
+				PRAGMA user_version = 3;
+			`);
+		});
+	}
+
+	private migrateToVersionFour(): void {
+		this.withTransaction(() => {
+			this.db.exec(`
+				ALTER TABLE memory_extraction_runs ADD COLUMN generation_mode TEXT NOT NULL DEFAULT 'manual'
+					CHECK (generation_mode IN ('manual', 'inline'));
+				ALTER TABLE memory_extraction_runs ADD COLUMN capture_status TEXT
+					CHECK (capture_status IS NULL OR capture_status IN ('completed', 'missing', 'invalid', 'truncated'));
+				ALTER TABLE memory_extraction_runs ADD COLUMN source_response_timestamp INTEGER;
+				ALTER TABLE memory_extraction_runs ADD COLUMN source_response_fingerprint TEXT;
+
+				ALTER TABLE memory_candidates ADD COLUMN generation_mode TEXT NOT NULL DEFAULT 'manual'
+					CHECK (generation_mode IN ('manual', 'inline'));
+				ALTER TABLE memory_candidates ADD COLUMN source_response_timestamp INTEGER;
+				ALTER TABLE memory_candidates ADD COLUMN source_response_fingerprint TEXT;
+				CREATE INDEX memory_candidates_source_response
+					ON memory_candidates(source_session_id, source_response_fingerprint);
+
+				INSERT OR IGNORE INTO memory_settings (key, value, updated_at)
+					VALUES ('candidate_max_pending', '50', datetime('now'));
+				PRAGMA user_version = 4;
+			`);
+		});
+	}
+
+	private migrateToVersionFive(): void {
+		this.withTransaction(() => {
+			this.db.exec(`
+				INSERT INTO memory_settings (key, value, updated_at)
+				VALUES ('candidate_max_pending', '20', datetime('now'))
+				ON CONFLICT(key) DO UPDATE SET value = '20', updated_at = datetime('now');
+				DELETE FROM memory_settings WHERE key = 'gate_threshold';
+				PRAGMA user_version = 5;
+			`);
+		});
+		this.enforcePendingCandidateLimit(20);
+	}
+
+	private migrateToVersionSix(): void {
+		this.withTransaction(() => {
+			this.db.exec(`
+				CREATE TABLE memory_candidate_occurrences (
+					id TEXT PRIMARY KEY,
+					candidate_id TEXT NOT NULL REFERENCES memory_candidates(id) ON DELETE CASCADE,
+					extraction_run_id TEXT NOT NULL REFERENCES memory_extraction_runs(id) ON DELETE CASCADE,
+					source_session_id TEXT NOT NULL,
+					source_entry_id TEXT,
+					source_excerpt TEXT NOT NULL,
+					source_response_timestamp INTEGER,
+					source_response_fingerprint TEXT,
+					created_at TEXT NOT NULL,
+					expires_at TEXT NOT NULL
+				);
+				CREATE INDEX memory_candidate_occurrences_candidate
+					ON memory_candidate_occurrences(candidate_id, created_at DESC);
+
+				CREATE TABLE memory_recovery_operations (
+					id TEXT PRIMARY KEY,
+					operation_type TEXT NOT NULL CHECK (operation_type IN ('accept_global_candidate', 'move_memory')),
+					state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'resolved')),
+					source_scope TEXT NOT NULL CHECK (source_scope IN ('project', 'global')),
+					source_id TEXT NOT NULL,
+					destination_scope TEXT NOT NULL CHECK (destination_scope IN ('project', 'global')),
+					destination_id TEXT,
+					steps_json TEXT NOT NULL,
+					error_message TEXT NOT NULL,
+					created_at TEXT NOT NULL,
+					updated_at TEXT NOT NULL
+				);
+			`);
+			const candidates = this.db
+				.prepare("SELECT * FROM memory_candidates ORDER BY updated_at DESC, id DESC")
+				.all() as unknown as MemoryCandidateRow[];
+			const keepers = new Map<string, string>();
+			for (const row of candidates) {
+				const key = row.status === "pending" ? row.normalized_fingerprint : `accepted:${row.id}`;
+				const keeperId = keepers.get(key) ?? row.id;
+				keepers.set(key, keeperId);
+				this.db
+					.prepare(`
+					INSERT INTO memory_candidate_occurrences (
+						id, candidate_id, extraction_run_id, source_session_id, source_entry_id, source_excerpt,
+						source_response_timestamp, source_response_fingerprint, created_at, expires_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				`)
+					.run(
+						this.createId("occ"),
+						keeperId,
+						row.extraction_run_id,
+						row.source_session_id,
+						row.source_entry_id,
+						row.source_excerpt,
+						row.source_response_timestamp,
+						row.source_response_fingerprint,
+						row.created_at,
+						row.expires_at,
+					);
+				if (keeperId !== row.id) this.db.prepare("DELETE FROM memory_candidates WHERE id = ?").run(row.id);
+			}
+			this.db.exec(`
+				CREATE UNIQUE INDEX memory_candidates_pending_fingerprint
+					ON memory_candidates(normalized_fingerprint) WHERE status = 'pending';
+				PRAGMA user_version = 6;
+			`);
+		});
+		this.enforcePendingCandidateLimit(20);
+	}
+
+	private withTransaction<T>(operation: () => T): T {
+		this.db.exec("BEGIN IMMEDIATE");
+		try {
+			const result = operation();
+			this.db.exec("COMMIT");
+			return result;
+		} catch (error) {
+			try {
+				this.db.exec("ROLLBACK");
+			} catch {
+				// Preserve the original error.
+			}
+			throw error;
+		}
+	}
+
+	private insertMemory(input: AddMemoryInput): MemoryRecord {
+		const timestamp = this.now().toISOString();
+		const record: MemoryRecord = {
+			id: this.createId("mem"),
+			type: input.type,
+			content: normalizeContent(input.content),
+			status: "active",
+			pinned: false,
+			repositoryPath: this.repositoryPath,
+			branch: input.branch,
+			sourceSessionId: input.source.sessionId,
+			sourceEntryId: input.source.entryId,
+			createdBy: "user",
+			createdAt: timestamp,
+			updatedAt: timestamp,
+			supersedesId: input.supersedesId,
+			keywords: [],
+			scope: this.scope,
+		};
+		this.db
+			.prepare(`
+				INSERT INTO memories (
+					id, type, content, status, pinned, repository_path, branch, source_session_id,
+					source_entry_id, created_by, created_at, updated_at, supersedes_id
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`)
+			.run(
+				record.id,
+				record.type,
+				record.content,
+				record.status,
+				0,
+				record.repositoryPath,
+				record.branch ?? null,
+				record.sourceSessionId ?? null,
+				record.sourceEntryId ?? null,
+				record.createdBy,
+				record.createdAt,
+				record.updatedAt,
+				record.supersedesId ?? null,
+			);
+		this.syncFts(record.id, record.content, []);
+		return record;
+	}
+
+	private syncFts(memoryId: string, content: string, keywords: string[]): void {
+		this.db.prepare("DELETE FROM memory_fts WHERE memory_id = ?").run(memoryId);
+		this.db
+			.prepare("INSERT INTO memory_fts (memory_id, content, keywords) VALUES (?, ?, ?)")
+			.run(memoryId, content, keywords.join(" "));
+	}
+
+	private requireMemory(id: string): MemoryRecord {
+		const memory = this.getMemory(id);
+		if (!memory) throw new Error(`Memory not found: ${id}`);
+		return memory;
+	}
+
+	private toMemoryRecord(row: MemoryRow): MemoryRecord {
+		const keywordRows = this.db
+			.prepare("SELECT keyword FROM memory_keywords WHERE memory_id = ? ORDER BY keyword")
+			.all(row.id) as unknown as KeywordRow[];
+		return {
+			id: row.id,
+			type: row.type,
+			content: row.content,
+			status: row.status,
+			pinned: row.pinned === 1,
+			repositoryPath: row.repository_path,
+			branch: row.branch ?? undefined,
+			sourceSessionId: row.source_session_id ?? undefined,
+			sourceEntryId: row.source_entry_id ?? undefined,
+			createdBy: row.created_by,
+			createdAt: row.created_at,
+			updatedAt: row.updated_at,
+			supersedesId: row.supersedes_id ?? undefined,
+			keywords: keywordRows.map((keywordRow) => keywordRow.keyword),
+			scope: this.scope,
+		};
+	}
+
+	private toMemoryCandidate(row: MemoryCandidateRow): MemoryCandidate {
+		const occurrenceRows = this.db
+			.prepare("SELECT * FROM memory_candidate_occurrences WHERE candidate_id = ? ORDER BY created_at DESC, id DESC")
+			.all(row.id) as unknown as MemoryCandidateOccurrenceRow[];
+		return {
+			id: row.id,
+			extractionRunId: row.extraction_run_id,
+			proposedType: row.proposed_type,
+			proposedScope: row.proposed_scope,
+			proposedAction: row.proposed_action,
+			targetMemoryId: row.target_memory_id ?? undefined,
+			content: row.content,
+			normalizedFingerprint: row.normalized_fingerprint,
+			confidence: row.confidence,
+			rationale: row.rationale,
+			sourceSessionId: row.source_session_id,
+			sourceEntryId: row.source_entry_id ?? undefined,
+			sourceExcerpt: row.source_excerpt,
+			relatedMemoryId: row.related_memory_id ?? undefined,
+			similarity: row.similarity ?? undefined,
+			status: row.status,
+			createdAt: row.created_at,
+			updatedAt: row.updated_at,
+			expiresAt: row.expires_at,
+			acceptedMemoryId: row.accepted_memory_id ?? undefined,
+			generationMode: row.generation_mode,
+			sourceResponseTimestamp: row.source_response_timestamp ?? undefined,
+			sourceResponseFingerprint: row.source_response_fingerprint ?? undefined,
+			occurrences: occurrenceRows.map((occurrence) => ({
+				id: occurrence.id,
+				candidateId: occurrence.candidate_id,
+				extractionRunId: occurrence.extraction_run_id,
+				sourceSessionId: occurrence.source_session_id,
+				sourceEntryId: occurrence.source_entry_id ?? undefined,
+				sourceExcerpt: occurrence.source_excerpt,
+				sourceResponseTimestamp: occurrence.source_response_timestamp ?? undefined,
+				sourceResponseFingerprint: occurrence.source_response_fingerprint ?? undefined,
+				createdAt: occurrence.created_at,
+				expiresAt: occurrence.expires_at,
+			})),
+		};
+	}
+
+	private toExtractionRun(row: ExtractionRunRow): ExtractionRun {
+		let gateReasons: string[] = [];
+		try {
+			const parsed: unknown = JSON.parse(row.gate_reasons_json);
+			if (Array.isArray(parsed)) gateReasons = parsed.filter((value): value is string => typeof value === "string");
+		} catch {
+			// Preserve the run even if an older diagnostic payload is malformed.
+		}
+		return {
+			id: row.id,
+			sessionId: row.session_id,
+			sourceEntryId: row.source_entry_id ?? undefined,
+			turnFingerprint: row.turn_fingerprint,
+			gateScore: row.gate_score,
+			gateReasons,
+			status: row.status,
+			modelProvider: row.model_provider ?? undefined,
+			modelId: row.model_id ?? undefined,
+			inputCharacters: row.input_characters,
+			outputCharacters: row.output_characters,
+			candidateCount: row.candidate_count,
+			errorMessage: row.error_message ?? undefined,
+			createdAt: row.created_at,
+			completedAt: row.completed_at ?? undefined,
+			generationMode: row.generation_mode,
+			captureStatus: row.capture_status ?? undefined,
+			sourceResponseTimestamp: row.source_response_timestamp ?? undefined,
+			sourceResponseFingerprint: row.source_response_fingerprint ?? undefined,
+		};
+	}
+
+	addMemory(input: AddMemoryInput): MemoryRecord {
+		return this.withTransaction(() => this.insertMemory(input));
+	}
+
+	getMemory(id: string): MemoryRecord | undefined {
+		const row = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(id) as MemoryRow | undefined;
+		return row ? this.toMemoryRecord(row) : undefined;
+	}
+
+	listMemories(status?: MemoryStatus): MemoryRecord[] {
+		const rows = (status
+			? this.db
+					.prepare("SELECT * FROM memories WHERE repository_path = ? AND status = ? ORDER BY updated_at DESC, id")
+					.all(this.repositoryPath, status)
+			: this.db
+					.prepare("SELECT * FROM memories WHERE repository_path = ? ORDER BY updated_at DESC, id")
+					.all(this.repositoryPath)) as unknown as MemoryRow[];
+		return rows.map((row) => this.toMemoryRecord(row));
+	}
+
+	listActiveMemories(branch?: string): MemoryRecord[] {
+		const rows = (branch
+			? this.db
+					.prepare(`
+						SELECT * FROM memories
+						WHERE repository_path = ? AND status = 'active' AND (branch IS NULL OR branch = ?)
+					`)
+					.all(this.repositoryPath, branch)
+			: this.db
+					.prepare(`
+						SELECT * FROM memories
+						WHERE repository_path = ? AND status = 'active' AND branch IS NULL
+					`)
+					.all(this.repositoryPath)) as unknown as MemoryRow[];
+		return rows.map((row) => this.toMemoryRecord(row));
+	}
+
+	editMemory(id: string, content: string): MemoryRecord {
+		return this.withTransaction(() => {
+			const memory = this.requireMemory(id);
+			const normalized = normalizeContent(content);
+			const updatedAt = this.now().toISOString();
+			this.db.prepare("UPDATE memories SET content = ?, updated_at = ? WHERE id = ?").run(normalized, updatedAt, id);
+			this.syncFts(id, normalized, memory.keywords);
+			return { ...memory, content: normalized, updatedAt };
+		});
+	}
+
+	setPinned(id: string, pinned: boolean): MemoryRecord {
+		return this.withTransaction(() => {
+			const memory = this.requireMemory(id);
+			const updatedAt = this.now().toISOString();
+			this.db
+				.prepare("UPDATE memories SET pinned = ?, updated_at = ? WHERE id = ?")
+				.run(pinned ? 1 : 0, updatedAt, id);
+			return { ...memory, pinned, updatedAt };
+		});
+	}
+
+	setStatus(id: string, status: Extract<MemoryStatus, "active" | "disabled">): MemoryRecord {
+		return this.withTransaction(() => {
+			const memory = this.requireMemory(id);
+			if (memory.status === "superseded") throw new Error(`Superseded memory cannot be changed to ${status}: ${id}`);
+			const updatedAt = this.now().toISOString();
+			this.db.prepare("UPDATE memories SET status = ?, updated_at = ? WHERE id = ?").run(status, updatedAt, id);
+			return { ...memory, status, updatedAt };
+		});
+	}
+
+	supersedeMemory(id: string, input: Omit<AddMemoryInput, "supersedesId">): MemoryRecord {
+		return this.withTransaction(() => {
+			const previous = this.requireMemory(id);
+			if (previous.status === "superseded") throw new Error(`Memory is already superseded: ${id}`);
+			const replacement = this.insertMemory({ ...input, supersedesId: id });
+			this.db
+				.prepare("UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ?")
+				.run(this.now().toISOString(), id);
+			return replacement;
+		});
+	}
+
+	replaceMemoryWithExisting(id: string, replacementId: string): MemoryRecord {
+		return this.withTransaction(() => {
+			if (id === replacementId) throw new Error("A memory cannot replace itself");
+			const previous = this.requireMemory(id);
+			if (previous.status === "superseded") throw new Error(`Memory is already superseded: ${id}`);
+			const replacement = this.requireMemory(replacementId);
+			if (replacement.status !== "active") throw new Error(`Replacement memory must be active: ${replacementId}`);
+			this.db
+				.prepare("UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ?")
+				.run(this.now().toISOString(), id);
+			return replacement;
+		});
+	}
+
+	markMemorySuperseded(id: string): MemoryRecord {
+		return this.withTransaction(() => {
+			const memory = this.requireMemory(id);
+			if (memory.status === "superseded") throw new Error(`Memory is already superseded: ${id}`);
+			const updatedAt = this.now().toISOString();
+			this.db.prepare("UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ?").run(updatedAt, id);
+			return { ...memory, status: "superseded", updatedAt };
+		});
+	}
+
+	deleteMemory(id: string): void {
+		this.withTransaction(() => {
+			this.requireMemory(id);
+			this.db.prepare("DELETE FROM memory_fts WHERE memory_id = ?").run(id);
+			this.db.prepare("DELETE FROM memories WHERE id = ?").run(id);
+		});
+	}
+
+	rollbackSupersede(replacementId: string, previousId: string): void {
+		this.withTransaction(() => {
+			const replacement = this.requireMemory(replacementId);
+			if (replacement.supersedesId !== previousId)
+				throw new Error("Replacement does not supersede the expected memory");
+			this.db.prepare("DELETE FROM memory_fts WHERE memory_id = ?").run(replacementId);
+			this.db.prepare("DELETE FROM memories WHERE id = ?").run(replacementId);
+			this.db
+				.prepare("UPDATE memories SET status = 'active', updated_at = ? WHERE id = ?")
+				.run(this.now().toISOString(), previousId);
+		});
+	}
+
+	setKeywords(id: string, keywords: string[]): MemoryRecord {
+		return this.withTransaction(() => {
+			const memory = this.requireMemory(id);
+			const normalized = normalizeKeywords(keywords);
+			this.db.prepare("DELETE FROM memory_keywords WHERE memory_id = ?").run(id);
+			const insert = this.db.prepare("INSERT INTO memory_keywords (memory_id, keyword) VALUES (?, ?)");
+			for (const keyword of normalized) insert.run(id, keyword);
+			const updatedAt = this.now().toISOString();
+			this.db.prepare("UPDATE memories SET updated_at = ? WHERE id = ?").run(updatedAt, id);
+			this.syncFts(id, memory.content, normalized);
+			return { ...memory, keywords: normalized, updatedAt };
+		});
+	}
+
+	searchFts(query: string): FtsMatch[] {
+		if (!query) return [];
+		const rows = this.db
+			.prepare("SELECT memory_id, bm25(memory_fts) AS rank FROM memory_fts WHERE memory_fts MATCH ?")
+			.all(query) as unknown as FtsRow[];
+		return rows.map((row) => ({ memoryId: row.memory_id, rank: row.rank, scope: this.scope }));
+	}
+
+	writeInjectionAudit(input: InjectionAuditInput): string {
+		return this.withTransaction(() => {
+			const injectionId = this.createId("inj");
+			this.db
+				.prepare(`
+					INSERT INTO injections (
+						id, session_id, session_entry_id, prompt_excerpt, token_budget, estimated_tokens, candidate_count,
+						injected_count, omitted_count, created_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				`)
+				.run(
+					injectionId,
+					input.sessionId,
+					input.sessionEntryId ?? null,
+					input.promptExcerpt,
+					input.tokenBudget,
+					input.estimatedTokens,
+					input.candidateCount,
+					input.items.length,
+					input.omittedCount,
+					this.now().toISOString(),
+				);
+			const insertItem = this.db.prepare(`
+				INSERT INTO injection_items (
+					injection_id, memory_id_snapshot, position, score, reasons_json, estimated_tokens,
+					type_snapshot, content_snapshot, keywords_snapshot, scope_snapshot
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`);
+			for (const item of input.items) {
+				insertItem.run(
+					injectionId,
+					item.memory.id,
+					item.position,
+					item.score,
+					JSON.stringify(item.reasons),
+					item.estimatedTokens,
+					item.memory.type,
+					item.memory.content,
+					JSON.stringify(item.memory.keywords),
+					item.memory.scope,
+				);
+			}
+			return injectionId;
+		});
+	}
+
+	getMemoryUsage(scope: MemoryScope, sessionId: string): MemoryUsage[] {
+		const rows = this.db
+			.prepare(`
+				SELECT
+					ii.memory_id_snapshot AS memory_id,
+					MAX(i.created_at) AS last_used_at,
+					MAX(CASE WHEN i.session_id = ? THEN 1 ELSE 0 END) AS used_in_session
+				FROM injection_items ii
+				JOIN injections i ON i.id = ii.injection_id
+				WHERE ii.scope_snapshot = ?
+				GROUP BY ii.memory_id_snapshot
+			`)
+			.all(sessionId, scope) as unknown as Array<{
+			memory_id: string;
+			last_used_at: string;
+			used_in_session: number;
+		}>;
+		return rows.map((row) => ({
+			memoryId: row.memory_id,
+			lastUsedAt: row.last_used_at,
+			usedInSession: row.used_in_session === 1,
+		}));
+	}
+
+	startExtractionRun(input: StartExtractionRunInput): ExtractionRun | undefined {
+		const timestamp = this.now().toISOString();
+		const id = this.createId("ext");
+		const result = this.db
+			.prepare(`
+				INSERT OR IGNORE INTO memory_extraction_runs (
+					id, session_id, source_entry_id, turn_fingerprint, gate_score, gate_reasons_json,
+					status, model_provider, model_id, input_characters, error_message, created_at,
+					completed_at, generation_mode, capture_status, source_response_timestamp,
+					source_response_fingerprint
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`)
+			.run(
+				id,
+				input.sessionId,
+				input.sourceEntryId ?? null,
+				input.turnFingerprint,
+				input.gateScore,
+				JSON.stringify(input.gateReasons),
+				input.status,
+				input.modelProvider ?? null,
+				input.modelId ?? null,
+				input.inputCharacters ?? 0,
+				input.errorMessage ?? null,
+				timestamp,
+				input.status === "skipped" ? timestamp : null,
+				input.generationMode ?? "manual",
+				input.captureStatus ?? null,
+				input.sourceResponseTimestamp ?? null,
+				input.sourceResponseFingerprint ?? null,
+			);
+		if (result.changes === 0) return undefined;
+		return this.getExtractionRun(id);
+	}
+
+	getExtractionRun(id: string): ExtractionRun | undefined {
+		const row = this.db.prepare("SELECT * FROM memory_extraction_runs WHERE id = ?").get(id) as
+			| ExtractionRunRow
+			| undefined;
+		return row ? this.toExtractionRun(row) : undefined;
+	}
+
+	getLatestExtractionRun(): ExtractionRun | undefined {
+		const row = this.db
+			.prepare("SELECT * FROM memory_extraction_runs ORDER BY created_at DESC, id DESC LIMIT 1")
+			.get() as ExtractionRunRow | undefined;
+		return row ? this.toExtractionRun(row) : undefined;
+	}
+
+	getExtractionRunByFingerprint(fingerprint: string): ExtractionRun | undefined {
+		const row = this.db.prepare("SELECT * FROM memory_extraction_runs WHERE turn_fingerprint = ?").get(fingerprint) as
+			| ExtractionRunRow
+			| undefined;
+		return row ? this.toExtractionRun(row) : undefined;
+	}
+
+	hasExtractionFingerprint(fingerprint: string): boolean {
+		return Boolean(this.getExtractionRunByFingerprint(fingerprint));
+	}
+
+	restartExtractionRun(id: string, input: StartExtractionRunInput): ExtractionRun {
+		const previous = this.getExtractionRun(id);
+		if (!previous || (previous.status !== "failed" && previous.status !== "cancelled")) {
+			throw new Error(`Failed or cancelled extraction run not found: ${id}`);
+		}
+		this.db
+			.prepare(`
+				UPDATE memory_extraction_runs SET gate_score = ?, gate_reasons_json = ?, status = 'running',
+					model_provider = ?, model_id = ?, input_characters = ?, output_characters = 0,
+					candidate_count = 0, error_message = NULL, completed_at = NULL
+				WHERE id = ?
+			`)
+			.run(
+				input.gateScore,
+				JSON.stringify(input.gateReasons),
+				input.modelProvider ?? null,
+				input.modelId ?? null,
+				input.inputCharacters ?? 0,
+				id,
+			);
+		return this.getExtractionRun(id)!;
+	}
+
+	finishExtractionRun(id: string, input: FinishExtractionRunInput): ExtractionRun {
+		const completedAt = this.now().toISOString();
+		const result = this.db
+			.prepare(`
+				UPDATE memory_extraction_runs SET
+					status = ?, output_characters = COALESCE(?, output_characters),
+					candidate_count = COALESCE(?, candidate_count), error_message = ?, completed_at = ?
+				WHERE id = ?
+			`)
+			.run(
+				input.status,
+				input.outputCharacters ?? null,
+				input.candidateCount ?? null,
+				input.errorMessage ?? null,
+				completedAt,
+				id,
+			);
+		if (result.changes === 0) throw new Error(`Extraction run not found: ${id}`);
+		return this.getExtractionRun(id)!;
+	}
+
+	insertMemoryCandidates(extractionRunId: string, inputs: AddMemoryCandidateInput[]): MemoryCandidate[] {
+		const inserted = this.withTransaction(() => {
+			if (!this.getExtractionRun(extractionRunId)) throw new Error(`Extraction run not found: ${extractionRunId}`);
+			const insert = this.db.prepare(`
+				INSERT INTO memory_candidates (
+					id, extraction_run_id, proposed_type, proposed_scope, proposed_action, target_memory_id,
+					content, normalized_fingerprint, confidence, rationale, source_session_id, source_entry_id,
+					source_excerpt, related_memory_id, similarity, status, created_at, updated_at, expires_at,
+					generation_mode, source_response_timestamp, source_response_fingerprint
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+			`);
+			const result: MemoryCandidate[] = [];
+			const insertOccurrence = this.db.prepare(`
+				INSERT INTO memory_candidate_occurrences (
+					id, candidate_id, extraction_run_id, source_session_id, source_entry_id, source_excerpt,
+					source_response_timestamp, source_response_fingerprint, created_at, expires_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`);
+			for (const input of inputs) {
+				const timestamp = this.now().toISOString();
+				const existing = this.db
+					.prepare("SELECT * FROM memory_candidates WHERE normalized_fingerprint = ? AND status = 'pending'")
+					.get(input.normalizedFingerprint) as MemoryCandidateRow | undefined;
+				const id = existing?.id ?? this.createId("cand");
+				if (existing) {
+					this.db
+						.prepare(`
+						UPDATE memory_candidates SET extraction_run_id = ?, confidence = ?, rationale = ?,
+							source_session_id = ?, source_entry_id = ?, source_excerpt = ?, related_memory_id = ?,
+							similarity = ?, updated_at = ?, expires_at = ?, generation_mode = ?,
+							source_response_timestamp = ?, source_response_fingerprint = ? WHERE id = ?
+					`)
+						.run(
+							extractionRunId,
+							input.confidence,
+							input.rationale,
+							input.sourceSessionId,
+							input.sourceEntryId ?? null,
+							input.sourceExcerpt,
+							input.relatedMemoryId ?? null,
+							input.similarity ?? null,
+							timestamp,
+							input.expiresAt,
+							input.generationMode ?? "manual",
+							input.sourceResponseTimestamp ?? null,
+							input.sourceResponseFingerprint ?? null,
+							id,
+						);
+				} else {
+					insert.run(
+						id,
+						extractionRunId,
+						input.proposedType,
+						input.proposedScope,
+						input.proposedAction,
+						input.targetMemoryId ?? null,
+						normalizeContent(input.content),
+						input.normalizedFingerprint,
+						input.confidence,
+						input.rationale,
+						input.sourceSessionId,
+						input.sourceEntryId ?? null,
+						input.sourceExcerpt,
+						input.relatedMemoryId ?? null,
+						input.similarity ?? null,
+						timestamp,
+						timestamp,
+						input.expiresAt,
+						input.generationMode ?? "manual",
+						input.sourceResponseTimestamp ?? null,
+						input.sourceResponseFingerprint ?? null,
+					);
+				}
+				insertOccurrence.run(
+					this.createId("occ"),
+					id,
+					extractionRunId,
+					input.sourceSessionId,
+					input.sourceEntryId ?? null,
+					input.sourceExcerpt,
+					input.sourceResponseTimestamp ?? null,
+					input.sourceResponseFingerprint ?? null,
+					timestamp,
+					input.expiresAt,
+				);
+				result.push(this.getMemoryCandidate(id)!);
+			}
+			return result;
+		});
+		this.enforcePendingCandidateLimit();
+		return inserted;
+	}
+
+	getMemoryCandidate(id: string): MemoryCandidate | undefined {
+		const row = this.db.prepare("SELECT * FROM memory_candidates WHERE id = ?").get(id) as
+			| MemoryCandidateRow
+			| undefined;
+		return row ? this.toMemoryCandidate(row) : undefined;
+	}
+
+	listPendingCandidates(): MemoryCandidate[] {
+		const rows = this.db
+			.prepare("SELECT * FROM memory_candidates WHERE status = 'pending' ORDER BY created_at, id")
+			.all() as unknown as MemoryCandidateRow[];
+		return rows.map((row) => this.toMemoryCandidate(row));
+	}
+
+	findPendingCandidateByFingerprint(fingerprint: string): MemoryCandidate | undefined {
+		const row = this.db
+			.prepare(`
+				SELECT * FROM memory_candidates
+				WHERE normalized_fingerprint = ? AND status = 'pending'
+				ORDER BY created_at DESC LIMIT 1
+			`)
+			.get(fingerprint) as MemoryCandidateRow | undefined;
+		return row ? this.toMemoryCandidate(row) : undefined;
+	}
+
+	updateMemoryCandidate(
+		id: string,
+		update: Partial<
+			Pick<
+				MemoryCandidate,
+				| "proposedType"
+				| "proposedScope"
+				| "proposedAction"
+				| "targetMemoryId"
+				| "content"
+				| "normalizedFingerprint"
+				| "relatedMemoryId"
+				| "similarity"
+			>
+		>,
+	): MemoryCandidate {
+		const candidate = this.getMemoryCandidate(id);
+		if (!candidate || candidate.status !== "pending") throw new Error(`Pending memory candidate not found: ${id}`);
+		const next = { ...candidate, ...update, updatedAt: this.now().toISOString() };
+		this.db
+			.prepare(`
+				UPDATE memory_candidates SET proposed_type = ?, proposed_scope = ?, proposed_action = ?,
+					target_memory_id = ?, content = ?, normalized_fingerprint = ?, related_memory_id = ?,
+					similarity = ?, updated_at = ? WHERE id = ? AND status = 'pending'
+			`)
+			.run(
+				next.proposedType,
+				next.proposedScope,
+				next.proposedAction,
+				next.targetMemoryId ?? null,
+				normalizeContent(next.content),
+				next.normalizedFingerprint,
+				next.relatedMemoryId ?? null,
+				next.similarity ?? null,
+				next.updatedAt,
+				id,
+			);
+		return this.getMemoryCandidate(id)!;
+	}
+
+	private insertCandidateReview(
+		candidate: MemoryCandidate,
+		outcome: "accepted" | "rejected" | "expired",
+		reason?: string,
+		acceptedMemoryId?: string,
+	): void {
+		this.db
+			.prepare(`
+				INSERT INTO memory_candidate_reviews (
+					id, candidate_id, extraction_run_id, outcome, reason, accepted_memory_id, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?)
+			`)
+			.run(
+				this.createId("rev"),
+				candidate.id,
+				candidate.extractionRunId,
+				outcome,
+				reason ?? null,
+				acceptedMemoryId ?? null,
+				this.now().toISOString(),
+			);
+	}
+
+	rejectMemoryCandidate(id: string, reason?: string, outcome: "rejected" | "expired" = "rejected"): void {
+		this.withTransaction(() => {
+			const candidate = this.getMemoryCandidate(id);
+			if (!candidate || candidate.status !== "pending") throw new Error(`Pending memory candidate not found: ${id}`);
+			this.insertCandidateReview(candidate, outcome, reason);
+			this.db.prepare("DELETE FROM memory_candidates WHERE id = ?").run(id);
+		});
+	}
+
+	cleanupExpiredCandidates(): number {
+		const now = this.now().toISOString();
+		this.db
+			.prepare(`
+			DELETE FROM memory_candidate_occurrences
+			WHERE expires_at <= ? AND candidate_id IN (
+				SELECT id FROM memory_candidates WHERE status = 'pending'
+			)
+		`)
+			.run(now);
+		const rows = this.db
+			.prepare(`
+			SELECT * FROM memory_candidates
+			WHERE status = 'pending' AND NOT EXISTS (
+				SELECT 1 FROM memory_candidate_occurrences occurrence WHERE occurrence.candidate_id = memory_candidates.id
+			)
+		`)
+			.all() as unknown as MemoryCandidateRow[];
+		for (const row of rows) this.rejectMemoryCandidate(row.id, "candidate_ttl_elapsed", "expired");
+		return rows.length;
+	}
+
+	enforcePendingCandidateLimit(limit = this.getCandidateMaxPending()): number {
+		if (!Number.isInteger(limit) || limit < 1) throw new Error("Pending candidate limit must be a positive integer");
+		const count = (
+			this.db.prepare("SELECT count(*) AS count FROM memory_candidates WHERE status = 'pending'").get() as {
+				count: number;
+			}
+		).count;
+		const overflow = Math.max(0, count - limit);
+		if (overflow === 0) return 0;
+		const rows = this.db
+			.prepare("SELECT id FROM memory_candidates WHERE status = 'pending' ORDER BY created_at, id LIMIT ?")
+			.all(overflow) as unknown as Array<{ id: string }>;
+		for (const row of rows) this.rejectMemoryCandidate(row.id, "candidate_limit_exceeded", "expired");
+		return rows.length;
+	}
+
+	markMemoryCandidateAccepted(id: string, acceptedMemoryId: string): MemoryCandidate {
+		return this.withTransaction(() => {
+			const candidate = this.getMemoryCandidate(id);
+			if (!candidate || candidate.status !== "pending") throw new Error(`Pending memory candidate not found: ${id}`);
+			const updatedAt = this.now().toISOString();
+			this.db
+				.prepare(
+					"UPDATE memory_candidates SET status = 'accepted', accepted_memory_id = ?, updated_at = ? WHERE id = ?",
+				)
+				.run(acceptedMemoryId, updatedAt, id);
+			this.insertCandidateReview(candidate, "accepted", undefined, acceptedMemoryId);
+			return this.getMemoryCandidate(id)!;
+		});
+	}
+
+	acceptProjectMemoryCandidate(id: string): MemoryRecord {
+		return this.withTransaction(() => {
+			const candidate = this.getMemoryCandidate(id);
+			if (!candidate || candidate.status !== "pending") throw new Error(`Pending memory candidate not found: ${id}`);
+			if (candidate.proposedScope !== "project") throw new Error(`Candidate ${id} does not target project memory`);
+			const source = { sessionId: candidate.sourceSessionId, entryId: candidate.sourceEntryId };
+			const memory =
+				candidate.proposedAction === "supersede" && candidate.targetMemoryId
+					? (() => {
+							const previous = this.requireMemory(candidate.targetMemoryId!);
+							if (previous.status === "superseded")
+								throw new Error(`Memory is already superseded: ${candidate.targetMemoryId}`);
+							const replacement = this.insertMemory({
+								type: candidate.proposedType,
+								content: candidate.content,
+								source,
+								supersedesId: previous.id,
+							});
+							this.db
+								.prepare("UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ?")
+								.run(this.now().toISOString(), previous.id);
+							return replacement;
+						})()
+					: this.insertMemory({ type: candidate.proposedType, content: candidate.content, source });
+			const updatedAt = this.now().toISOString();
+			this.db
+				.prepare(
+					"UPDATE memory_candidates SET status = 'accepted', accepted_memory_id = ?, updated_at = ? WHERE id = ?",
+				)
+				.run(memory.id, updatedAt, candidate.id);
+			this.insertCandidateReview(candidate, "accepted", undefined, memory.id);
+			return memory;
+		});
+	}
+
+	getSetting(key: string): string | undefined {
+		return (
+			this.db.prepare("SELECT value FROM memory_settings WHERE key = ?").get(key) as { value: string } | undefined
+		)?.value;
+	}
+
+	setSetting(key: string, value: string): void {
+		this.db
+			.prepare(`
+				INSERT INTO memory_settings (key, value, updated_at) VALUES (?, ?, ?)
+				ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+			`)
+			.run(key, value, this.now().toISOString());
+	}
+
+	isAutoExtractEnabled(): boolean {
+		return this.getSetting("auto_extract") !== "false";
+	}
+
+	getCandidateTtlDays(): number {
+		const value = Number(this.getSetting("candidate_ttl_days"));
+		return Number.isFinite(value) && value > 0 ? value : 7;
+	}
+
+	getCandidateMaxPending(): number {
+		const value = Number(this.getSetting("candidate_max_pending"));
+		return Number.isInteger(value) && value > 0 ? Math.min(value, 20) : 20;
+	}
+
+	getMemoryTokenBudget(): MemoryTokenBudget {
+		const value = Number(this.getSetting("memory_token_budget"));
+		return isMemoryTokenBudget(value) ? value : DEFAULT_TOKEN_BUDGET;
+	}
+
+	setMemoryTokenBudget(tokenBudget: MemoryTokenBudget): void {
+		if (!isMemoryTokenBudget(tokenBudget)) throw new Error("Unsupported memory token budget");
+		this.setSetting("memory_token_budget", String(tokenBudget));
+	}
+
+	recordRecoveryOperation(input: {
+		operationType: MemoryRecoveryOperation["operationType"];
+		sourceScope: MemoryScope;
+		sourceId: string;
+		destinationScope: MemoryScope;
+		destinationId?: string;
+		steps: string[];
+		errorMessage: string;
+	}): MemoryRecoveryOperation {
+		const id = this.createId("rec");
+		const timestamp = this.now().toISOString();
+		this.db
+			.prepare(`
+			INSERT INTO memory_recovery_operations (
+				id, operation_type, state, source_scope, source_id, destination_scope, destination_id,
+				steps_json, error_message, created_at, updated_at
+			) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+			.run(
+				id,
+				input.operationType,
+				input.sourceScope,
+				input.sourceId,
+				input.destinationScope,
+				input.destinationId ?? null,
+				JSON.stringify(input.steps),
+				input.errorMessage.slice(0, 2000),
+				timestamp,
+				timestamp,
+			);
+		return this.getRecoveryOperation(id)!;
+	}
+
+	getRecoveryOperation(id: string): MemoryRecoveryOperation | undefined {
+		const row = this.db.prepare("SELECT * FROM memory_recovery_operations WHERE id = ?").get(id) as
+			| MemoryRecoveryOperationRow
+			| undefined;
+		if (!row) return undefined;
+		let steps: string[] = [];
+		try {
+			const parsed: unknown = JSON.parse(row.steps_json);
+			if (Array.isArray(parsed)) steps = parsed.filter((step): step is string => typeof step === "string");
+		} catch {}
+		return {
+			id: row.id,
+			operationType: row.operation_type,
+			state: row.state,
+			sourceScope: row.source_scope,
+			sourceId: row.source_id,
+			destinationScope: row.destination_scope,
+			destinationId: row.destination_id ?? undefined,
+			steps,
+			errorMessage: row.error_message,
+			createdAt: row.created_at,
+			updatedAt: row.updated_at,
+		};
+	}
+
+	listPendingRecoveryOperations(): MemoryRecoveryOperation[] {
+		const rows = this.db
+			.prepare("SELECT id FROM memory_recovery_operations WHERE state = 'pending' ORDER BY created_at DESC")
+			.all() as unknown as Array<{ id: string }>;
+		return rows.flatMap((row) => {
+			const operation = this.getRecoveryOperation(row.id);
+			return operation ? [operation] : [];
+		});
+	}
+
+	resolveRecoveryOperation(id: string): MemoryRecoveryOperation {
+		const timestamp = this.now().toISOString();
+		const result = this.db
+			.prepare(
+				"UPDATE memory_recovery_operations SET state = 'resolved', updated_at = ? WHERE id = ? AND state = 'pending'",
+			)
+			.run(timestamp, id);
+		if (result.changes === 0) throw new Error(`Pending recovery operation not found: ${id}`);
+		return this.getRecoveryOperation(id)!;
+	}
+
+	deleteInjectionAudit(id: string): void {
+		this.withTransaction(() => {
+			this.db.prepare("DELETE FROM injections WHERE id = ?").run(id);
+		});
+	}
+
+	getSchemaVersion(): number {
+		return (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+	}
+
+	close(): void {
+		if (this.closed) return;
+		this.db.close();
+		this.closed = true;
+	}
+}

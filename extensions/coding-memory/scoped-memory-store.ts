@@ -1,0 +1,350 @@
+import { redactLikelySecrets } from "./candidate-consolidator.ts";
+import type {
+	AddMemoryCandidateInput,
+	AddMemoryInput,
+	ExtractionRun,
+	FinishExtractionRunInput,
+	FtsMatch,
+	InjectionAuditInput,
+	MemoryCandidate,
+	MemoryRecord,
+	MemoryScope,
+	MemoryStatus,
+	MemoryStore,
+	StartExtractionRunInput,
+} from "./memory-store.ts";
+
+export interface MemoryListItem {
+	memory: MemoryRecord;
+	lastUsedAt?: string;
+	usedInSession: boolean;
+}
+
+export interface ScopedMemoryStoreOptions {
+	project: MemoryStore;
+	global?: MemoryStore;
+	globalError?: string;
+}
+
+function compareListItems(left: MemoryListItem, right: MemoryListItem): number {
+	if (left.memory.pinned !== right.memory.pinned) return left.memory.pinned ? -1 : 1;
+	if (left.lastUsedAt !== right.lastUsedAt) return (right.lastUsedAt ?? "").localeCompare(left.lastUsedAt ?? "");
+	if (left.memory.updatedAt !== right.memory.updatedAt)
+		return right.memory.updatedAt.localeCompare(left.memory.updatedAt);
+	return left.memory.id.localeCompare(right.memory.id);
+}
+
+export class ScopedMemoryStore {
+	readonly project: MemoryStore;
+	readonly global?: MemoryStore;
+	readonly globalError?: string;
+
+	constructor(options: ScopedMemoryStoreOptions) {
+		this.project = options.project;
+		this.global = options.global;
+		this.globalError = options.globalError;
+	}
+
+	private storeFor(scope: MemoryScope): MemoryStore {
+		if (scope === "project") return this.project;
+		if (this.global) return this.global;
+		throw new Error(`Global memory is unavailable${this.globalError ? `: ${this.globalError}` : ""}`);
+	}
+
+	listMemories(status?: MemoryStatus): MemoryRecord[] {
+		return [...this.project.listMemories(status), ...(this.global?.listMemories(status) ?? [])];
+	}
+
+	listItems(sessionId: string, status?: MemoryStatus): MemoryListItem[] {
+		const usage = new Map<string, { lastUsedAt: string; usedInSession: boolean }>();
+		for (const scope of ["project", "global"] as const) {
+			for (const item of this.project.getMemoryUsage(scope, sessionId)) {
+				usage.set(`${scope}:${item.memoryId}`, item);
+			}
+		}
+		return this.listMemories(status)
+			.map((memory) => {
+				const itemUsage = usage.get(`${memory.scope}:${memory.id}`);
+				return {
+					memory,
+					lastUsedAt: itemUsage?.lastUsedAt,
+					usedInSession: itemUsage?.usedInSession ?? false,
+				};
+			})
+			.sort((left, right) => {
+				if (left.memory.scope !== right.memory.scope) return left.memory.scope === "project" ? -1 : 1;
+				return compareListItems(left, right);
+			});
+	}
+
+	listActiveMemories(branch?: string): MemoryRecord[] {
+		return [...this.project.listActiveMemories(branch), ...(this.global?.listActiveMemories() ?? [])];
+	}
+
+	searchFts(query: string): FtsMatch[] {
+		return [...this.project.searchFts(query), ...(this.global?.searchFts(query) ?? [])];
+	}
+
+	getMemory(scope: MemoryScope, id: string): MemoryRecord | undefined {
+		return this.storeFor(scope).getMemory(id);
+	}
+
+	addMemory(scope: MemoryScope, input: AddMemoryInput): MemoryRecord {
+		if (scope === "global" && input.branch) throw new Error("Global memories cannot be limited to a Git branch");
+		return this.storeFor(scope).addMemory(input);
+	}
+
+	editMemory(scope: MemoryScope, id: string, content: string): MemoryRecord {
+		return this.storeFor(scope).editMemory(id, content);
+	}
+
+	setPinned(scope: MemoryScope, id: string, pinned: boolean): MemoryRecord {
+		return this.storeFor(scope).setPinned(id, pinned);
+	}
+
+	setStatus(scope: MemoryScope, id: string, status: Extract<MemoryStatus, "active" | "disabled">): MemoryRecord {
+		return this.storeFor(scope).setStatus(id, status);
+	}
+
+	supersedeMemory(scope: MemoryScope, id: string, input: Omit<AddMemoryInput, "supersedesId">): MemoryRecord {
+		if (scope === "global" && input.branch) throw new Error("Global memories cannot be limited to a Git branch");
+		return this.storeFor(scope).supersedeMemory(id, input);
+	}
+
+	replaceMemoryWithExisting(
+		scope: MemoryScope,
+		id: string,
+		replacementScope: MemoryScope,
+		replacementId: string,
+	): MemoryRecord {
+		const source = this.storeFor(scope);
+		if (scope === replacementScope) return source.replaceMemoryWithExisting(id, replacementId);
+		const replacement = this.storeFor(replacementScope).getMemory(replacementId);
+		if (!replacement) throw new Error(`Replacement memory not found: ${replacementId}`);
+		if (replacement.status !== "active") throw new Error(`Replacement memory must be active: ${replacementId}`);
+		source.markMemorySuperseded(id);
+		return replacement;
+	}
+
+	deleteMemory(scope: MemoryScope, id: string): void {
+		this.storeFor(scope).deleteMemory(id);
+	}
+
+	setKeywords(scope: MemoryScope, id: string, keywords: string[]): MemoryRecord {
+		return this.storeFor(scope).setKeywords(id, keywords);
+	}
+
+	startExtractionRun(input: StartExtractionRunInput): ExtractionRun | undefined {
+		return this.project.startExtractionRun(input);
+	}
+
+	finishExtractionRun(id: string, input: FinishExtractionRunInput): ExtractionRun {
+		return this.project.finishExtractionRun(id, input);
+	}
+
+	hasExtractionFingerprint(fingerprint: string): boolean {
+		return this.project.hasExtractionFingerprint(fingerprint);
+	}
+
+	getLatestExtractionRun(): ExtractionRun | undefined {
+		return this.project.getLatestExtractionRun();
+	}
+
+	getExtractionRunByFingerprint(fingerprint: string): ExtractionRun | undefined {
+		return this.project.getExtractionRunByFingerprint(fingerprint);
+	}
+
+	restartExtractionRun(id: string, input: StartExtractionRunInput): ExtractionRun {
+		return this.project.restartExtractionRun(id, input);
+	}
+
+	insertMemoryCandidates(extractionRunId: string, inputs: AddMemoryCandidateInput[]): MemoryCandidate[] {
+		return this.project.insertMemoryCandidates(extractionRunId, inputs);
+	}
+
+	listPendingCandidates(): MemoryCandidate[] {
+		return this.project.listPendingCandidates();
+	}
+
+	getMemoryCandidate(id: string): MemoryCandidate | undefined {
+		return this.project.getMemoryCandidate(id);
+	}
+
+	findPendingCandidateByFingerprint(fingerprint: string): MemoryCandidate | undefined {
+		return this.project.findPendingCandidateByFingerprint(fingerprint);
+	}
+
+	updateMemoryCandidate(id: string, update: Parameters<MemoryStore["updateMemoryCandidate"]>[1]): MemoryCandidate {
+		return this.project.updateMemoryCandidate(id, update);
+	}
+
+	rejectMemoryCandidate(id: string, reason?: string): void {
+		this.project.rejectMemoryCandidate(id, reason);
+	}
+
+	cleanupExpiredCandidates(): number {
+		return this.project.cleanupExpiredCandidates();
+	}
+
+	enforcePendingCandidateLimit(limit?: number): number {
+		return this.project.enforcePendingCandidateLimit(limit);
+	}
+
+	acceptMemoryCandidate(id: string): MemoryRecord {
+		const candidate = this.project.getMemoryCandidate(id);
+		if (!candidate || candidate.status !== "pending") throw new Error(`Pending memory candidate not found: ${id}`);
+		if (candidate.proposedScope === "project") return this.project.acceptProjectMemoryCandidate(id);
+
+		const destination = this.storeFor("global");
+		const source = { sessionId: candidate.sourceSessionId, entryId: candidate.sourceEntryId };
+		const memory =
+			candidate.proposedAction === "supersede" && candidate.targetMemoryId
+				? destination.supersedeMemory(candidate.targetMemoryId, {
+						type: candidate.proposedType,
+						content: candidate.content,
+						source,
+					})
+				: destination.addMemory({ type: candidate.proposedType, content: candidate.content, source });
+		try {
+			this.project.markMemoryCandidateAccepted(id, memory.id);
+		} catch (error) {
+			const sourceError = error instanceof Error ? error.message : String(error);
+			try {
+				if (candidate.proposedAction === "supersede" && candidate.targetMemoryId) {
+					destination.rollbackSupersede(memory.id, candidate.targetMemoryId);
+				} else destination.deleteMemory(memory.id);
+			} catch (compensationError) {
+				this.project.recordRecoveryOperation({
+					operationType: "accept_global_candidate",
+					sourceScope: "project",
+					sourceId: id,
+					destinationScope: "global",
+					destinationId: memory.id,
+					steps: ["destination_created", "source_mark_failed", "compensation_failed"],
+					errorMessage: redactLikelySecrets(
+						`${sourceError}; compensation: ${compensationError instanceof Error ? compensationError.message : String(compensationError)}`,
+					),
+				});
+				throw new Error(
+					`Global memory ${memory.id} requires recovery after candidate acceptance failed: ${sourceError}`,
+				);
+			}
+			throw new Error(`Global candidate acceptance was rolled back and can be retried: ${sourceError}`);
+		}
+		return memory;
+	}
+
+	isAutoExtractEnabled(): boolean {
+		return this.project.isAutoExtractEnabled();
+	}
+
+	setAutoExtractEnabled(enabled: boolean): void {
+		this.project.setSetting("auto_extract", enabled ? "true" : "false");
+	}
+
+	getCandidateTtlDays(): number {
+		return this.project.getCandidateTtlDays();
+	}
+
+	getCandidateMaxPending(): number {
+		return this.project.getCandidateMaxPending();
+	}
+
+	getMemoryTokenBudget(): number {
+		return this.project.getMemoryTokenBudget();
+	}
+
+	setMemoryTokenBudget(tokenBudget: Parameters<MemoryStore["setMemoryTokenBudget"]>[0]): void {
+		this.project.setMemoryTokenBudget(tokenBudget);
+	}
+
+	moveMemory(scope: MemoryScope, id: string): MemoryRecord {
+		const source = this.storeFor(scope);
+		const destinationScope: MemoryScope = scope === "project" ? "global" : "project";
+		const destination = this.storeFor(destinationScope);
+		const memory = source.getMemory(id);
+		if (!memory) throw new Error(`Memory not found: ${id}`);
+		if (memory.status === "superseded") throw new Error("Superseded memory history cannot be moved");
+
+		const copy = destination.addMemory({
+			type: memory.type,
+			content: memory.content,
+			branch: destinationScope === "project" ? memory.branch : undefined,
+			source: {
+				sessionId: memory.sourceSessionId,
+				entryId: memory.sourceEntryId,
+			},
+		});
+		if (memory.keywords.length > 0) destination.setKeywords(copy.id, memory.keywords);
+		if (memory.pinned) destination.setPinned(copy.id, true);
+		if (memory.status === "disabled") destination.setStatus(copy.id, "disabled");
+
+		try {
+			source.deleteMemory(id);
+		} catch (error) {
+			const sourceError = error instanceof Error ? error.message : String(error);
+			try {
+				destination.deleteMemory(copy.id);
+			} catch (compensationError) {
+				this.project.recordRecoveryOperation({
+					operationType: "move_memory",
+					sourceScope: scope,
+					sourceId: id,
+					destinationScope,
+					destinationId: copy.id,
+					steps: ["destination_created", "source_delete_failed", "compensation_failed"],
+					errorMessage: redactLikelySecrets(
+						`${sourceError}; compensation: ${compensationError instanceof Error ? compensationError.message : String(compensationError)}`,
+					),
+				});
+				throw new Error(`Memory move requires recovery for destination ${copy.id}: ${sourceError}`);
+			}
+			throw new Error(`Memory move was rolled back and can be retried: ${sourceError}`);
+		}
+		return destination.getMemory(copy.id) ?? copy;
+	}
+
+	listPendingRecoveryOperations() {
+		return this.project.listPendingRecoveryOperations();
+	}
+
+	retryRecoveryOperation(id: string) {
+		const recovery = this.project.getRecoveryOperation(id);
+		if (!recovery || recovery.state !== "pending") throw new Error(`Pending recovery operation not found: ${id}`);
+		const destination = recovery.destinationId
+			? this.storeFor(recovery.destinationScope).getMemory(recovery.destinationId)
+			: undefined;
+
+		if (recovery.operationType === "accept_global_candidate") {
+			const candidate = this.project.getMemoryCandidate(recovery.sourceId);
+			if (candidate?.status === "pending" && destination) {
+				this.project.markMemoryCandidateAccepted(candidate.id, destination.id);
+			} else if (candidate?.status === "pending" && !destination) {
+				// Compensation already completed; the candidate can be retried normally.
+			} else if (!candidate || candidate.status !== "accepted" || !destination) {
+				throw new Error("Recovery state is ambiguous; candidate cannot be reconciled automatically");
+			}
+		} else {
+			const source = this.storeFor(recovery.sourceScope).getMemory(recovery.sourceId);
+			if (source && destination) {
+				this.storeFor(recovery.destinationScope).deleteMemory(destination.id);
+			} else if (!source && !destination) {
+				throw new Error("Recovery state is ambiguous because both source and destination are missing");
+			}
+		}
+		return this.project.resolveRecoveryOperation(id);
+	}
+
+	writeInjectionAudit(input: InjectionAuditInput): string {
+		return this.project.writeInjectionAudit(input);
+	}
+
+	deleteInjectionAudit(id: string): void {
+		this.project.deleteInjectionAudit(id);
+	}
+
+	close(): void {
+		this.project.close();
+		this.global?.close();
+	}
+}
