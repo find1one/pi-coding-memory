@@ -19,6 +19,7 @@ import {
 	LATEST_MEMORY_SCHEMA_VERSION,
 	migrateToVersionEight,
 	migrateToVersionNine,
+	migrateToVersionTen,
 	migrateToVersionSeven,
 } from "./storage/migrations.ts";
 import type { ExtractionProgress } from "./domain/extraction-progress.ts";
@@ -512,6 +513,7 @@ export class MemoryStore {
 		if (versionRow.user_version < 7) migrateToVersionSeven(this.db);
 		if (versionRow.user_version < 8) migrateToVersionEight(this.db);
 		if (versionRow.user_version < 9) migrateToVersionNine(this.db);
+		if (versionRow.user_version < 10) migrateToVersionTen(this.db);
 	}
 
 	private migrateToVersionOne(): void {

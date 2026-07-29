@@ -18,7 +18,7 @@ function startRun(store: ReturnType<typeof createTestMemoryStore>, fingerprint: 
 test("fresh stores migrate to the latest schema", (t) => {
 	const store = createTestMemoryStore();
 	t.after(() => store.close());
-	assert.equal(store.getSchemaVersion(), 9);
+	assert.equal(store.getSchemaVersion(), 10);
 });
 
 test("active project memories are returned and disabled memories are excluded", (t) => {

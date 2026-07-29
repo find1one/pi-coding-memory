@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export const LATEST_MEMORY_SCHEMA_VERSION = 9;
+export const LATEST_MEMORY_SCHEMA_VERSION = 10;
 
 function withImmediateTransaction(db: DatabaseSync, operation: () => void): void {
 	db.exec("BEGIN IMMEDIATE");
@@ -303,5 +303,116 @@ export function migrateToVersionNine(db: DatabaseSync, beforeVersionCommit?: () 
 		if (violations.length > 0) throw new Error("Schema v9 migration failed foreign-key validation");
 		beforeVersionCommit?.();
 		db.exec("PRAGMA user_version = 9");
+	});
+}
+
+export function migrateToVersionTen(db: DatabaseSync, beforeVersionCommit?: () => void): void {
+	const version = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+	if (version >= 10) return;
+	if (version !== 9) throw new Error(`Schema v10 migration requires schema v9, received v${version}`);
+
+	withImmediateTransaction(db, () => {
+		db.exec(`
+			CREATE TABLE session_capsules (
+				id TEXT PRIMARY KEY,
+				session_id TEXT NOT NULL CHECK (length(trim(session_id)) > 0),
+				branch_id TEXT NOT NULL CHECK (length(trim(branch_id)) > 0),
+				mode TEXT NOT NULL CHECK (mode IN ('entry', 'range')),
+				reason TEXT NOT NULL CHECK (reason IN ('normal', 'emergency')),
+				source_quality TEXT NOT NULL CHECK (source_quality IN ('raw', 'summary-derived')),
+				memory_coverage TEXT NOT NULL CHECK (memory_coverage IN ('complete', 'pending')),
+				status TEXT NOT NULL CHECK (status IN ('generated', 'active', 'inactive', 'failed')),
+				start_entry_id TEXT NOT NULL CHECK (length(trim(start_entry_id)) > 0),
+				end_entry_id TEXT NOT NULL CHECK (length(trim(end_entry_id)) > 0),
+				start_sequence INTEGER NOT NULL CHECK (start_sequence >= 0),
+				end_sequence INTEGER NOT NULL CHECK (end_sequence >= start_sequence),
+				content TEXT,
+				content_fingerprint TEXT NOT NULL CHECK (length(trim(content_fingerprint)) > 0),
+				pipeline_version TEXT NOT NULL CHECK (length(trim(pipeline_version)) > 0),
+				model_provider TEXT,
+				model_id TEXT,
+				input_estimated_tokens INTEGER NOT NULL CHECK (input_estimated_tokens >= 0),
+				output_estimated_tokens INTEGER NOT NULL CHECK (output_estimated_tokens >= 0),
+				requires_review INTEGER NOT NULL DEFAULT 0 CHECK (requires_review IN (0, 1)),
+				created_at TEXT NOT NULL,
+				activated_at TEXT,
+				deactivated_at TEXT,
+				recovered_at TEXT,
+				error_category TEXT,
+				error_message TEXT,
+				CHECK (
+					(mode = 'entry' AND start_entry_id = end_entry_id AND start_sequence = end_sequence) OR
+					(mode = 'range' AND start_entry_id <> end_entry_id AND end_sequence > start_sequence)
+				),
+				CHECK (reason <> 'normal' OR (memory_coverage = 'complete' AND requires_review = 0)),
+				CHECK (reason <> 'emergency' OR memory_coverage <> 'pending' OR requires_review = 1),
+				CHECK (
+					(status = 'failed' AND content IS NULL AND length(trim(error_category)) > 0 AND length(trim(error_message)) > 0) OR
+					(status <> 'failed' AND length(trim(content)) > 0 AND error_category IS NULL AND error_message IS NULL)
+				),
+				CHECK (
+					(status IN ('generated', 'failed') AND activated_at IS NULL AND deactivated_at IS NULL) OR
+					(status = 'active' AND activated_at IS NOT NULL AND deactivated_at IS NULL) OR
+					(status = 'inactive' AND activated_at IS NOT NULL AND deactivated_at IS NOT NULL)
+				),
+				CHECK (recovered_at IS NULL OR (reason = 'emergency' AND memory_coverage = 'complete'))
+			);
+			CREATE UNIQUE INDEX session_capsules_fingerprint ON session_capsules(
+				session_id, branch_id, start_sequence, end_sequence, mode, reason, content_fingerprint, pipeline_version
+			);
+			CREATE INDEX session_capsules_active_range ON session_capsules(
+				session_id, branch_id, status, start_sequence, end_sequence
+			);
+
+			CREATE TABLE capsule_sources (
+				capsule_id TEXT NOT NULL REFERENCES session_capsules(id) ON DELETE CASCADE,
+				source_index INTEGER NOT NULL CHECK (source_index >= 0),
+				source_kind TEXT NOT NULL CHECK (source_kind IN (
+					'direct-entry', 'effective-entry', 'included-capsule', 'parent-capsule'
+				)),
+				entry_id TEXT,
+				entry_sequence INTEGER CHECK (entry_sequence IS NULL OR entry_sequence >= 0),
+				source_capsule_id TEXT REFERENCES session_capsules(id) ON DELETE RESTRICT,
+				PRIMARY KEY (capsule_id, source_index),
+				CHECK (
+					(source_kind IN ('direct-entry', 'effective-entry') AND length(trim(entry_id)) > 0 AND entry_sequence IS NOT NULL AND source_capsule_id IS NULL) OR
+					(source_kind IN ('included-capsule', 'parent-capsule') AND entry_id IS NULL AND entry_sequence IS NULL AND source_capsule_id IS NOT NULL)
+				),
+				CHECK (source_capsule_id IS NULL OR source_capsule_id <> capsule_id),
+				UNIQUE (capsule_id, source_kind, entry_id),
+				UNIQUE (capsule_id, source_kind, source_capsule_id)
+			);
+			CREATE INDEX capsule_sources_capsule ON capsule_sources(capsule_id, source_index);
+			CREATE UNIQUE INDEX capsule_sources_one_parent ON capsule_sources(capsule_id)
+				WHERE source_kind = 'parent-capsule';
+
+			CREATE TABLE capsule_coverage (
+				capsule_id TEXT NOT NULL REFERENCES session_capsules(id) ON DELETE CASCADE,
+				coverage_index INTEGER NOT NULL CHECK (coverage_index >= 0),
+				entry_id TEXT NOT NULL CHECK (length(trim(entry_id)) > 0),
+				entry_sequence INTEGER NOT NULL CHECK (entry_sequence >= 0),
+				PRIMARY KEY (capsule_id, entry_id),
+				UNIQUE (capsule_id, coverage_index),
+				UNIQUE (capsule_id, entry_sequence)
+			);
+			CREATE INDEX capsule_coverage_capsule_sequence
+				ON capsule_coverage(capsule_id, entry_sequence);
+
+			CREATE TABLE capsule_activation_audit (
+				id TEXT PRIMARY KEY,
+				capsule_id TEXT NOT NULL REFERENCES session_capsules(id) ON DELETE RESTRICT,
+				event_type TEXT NOT NULL CHECK (event_type IN ('activated', 'deactivated', 'recovered')),
+				actor TEXT NOT NULL CHECK (actor IN ('system', 'user', 'memory-llm')),
+				related_capsule_id TEXT REFERENCES session_capsules(id) ON DELETE RESTRICT,
+				summary TEXT NOT NULL CHECK (length(trim(summary)) > 0 AND length(summary) <= 2000),
+				created_at TEXT NOT NULL
+			);
+			CREATE INDEX capsule_activation_audit_capsule
+				ON capsule_activation_audit(capsule_id, created_at, id);
+		`);
+		const violations = db.prepare("PRAGMA foreign_key_check").all();
+		if (violations.length > 0) throw new Error("Schema v10 migration failed foreign-key validation");
+		beforeVersionCommit?.();
+		db.exec("PRAGMA user_version = 10");
 	});
 }

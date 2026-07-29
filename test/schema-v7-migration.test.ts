@@ -77,7 +77,7 @@ function createVersionSixFixture(path: string): void {
 test("fresh stores retain all schema v7 extraction tables after later migrations", (t) => {
 	const store = new MemoryStore("/workspace/example", { databasePath: ":memory:" });
 	t.after(() => store.close());
-	assert.equal(store.getSchemaVersion(), 9);
+	assert.equal(store.getSchemaVersion(), 10);
 });
 
 test("a populated v6 database upgrades without inferring progress", (t) => {
@@ -86,7 +86,7 @@ test("a populated v6 database upgrades without inferring progress", (t) => {
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	createVersionSixFixture(path);
 	const store = new MemoryStore("/workspace/example", { databasePath: path });
-	assert.equal(store.getSchemaVersion(), 9);
+	assert.equal(store.getSchemaVersion(), 10);
 	assert.equal(store.getMemory("mem-old")?.content, "Run pnpm test");
 	assert.equal(store.getExtractionRun("ext-old")?.turnFingerprint, "old-fingerprint");
 	store.close();
