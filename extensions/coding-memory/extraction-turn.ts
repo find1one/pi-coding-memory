@@ -1,5 +1,20 @@
 import { createHash } from "node:crypto";
 
+export {
+	collectCompletedUserTurns,
+	indexSessionBranch,
+	resolveExtractionRange,
+	SessionRangeError,
+} from "./domain/session-turns.ts";
+export type {
+	CompletedUserTurn,
+	ExtractionRangeScope,
+	OrderedSessionEntry,
+	ResolvedExtractionRange,
+	SessionBranchIndex,
+	SessionRangeErrorCode,
+} from "./domain/session-turns.ts";
+
 export interface ExtractionTurn {
 	userPrompt: string;
 	assistantText: string;
