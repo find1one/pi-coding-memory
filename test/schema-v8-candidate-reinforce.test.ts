@@ -89,7 +89,7 @@ function createPopulatedVersionSevenFixture(db: DatabaseSync): void {
 test("fresh stores create schema v8 Candidate lineage and Memory Evidence", (t) => {
 	const store = new MemoryStore("/workspace/example", { databasePath: ":memory:" });
 	t.after(() => store.close());
-	assert.equal(store.getSchemaVersion(), 8);
+	assert.equal(store.getSchemaVersion(), 9);
 	const db = (store as unknown as { db: DatabaseSync }).db;
 	assert.match(schemaSql(db, "memory_candidates"), /'reinforce'/u);
 	for (const table of ["memory_candidates", "memory_candidate_occurrences", "memory_candidate_reviews"]) {

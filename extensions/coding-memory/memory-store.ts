@@ -9,7 +9,18 @@ import {
 	type ExtractionJobIdentity,
 	type ExtractionOperationCommit,
 } from "./storage/extraction-store.ts";
-import { LATEST_MEMORY_SCHEMA_VERSION, migrateToVersionEight, migrateToVersionSeven } from "./storage/migrations.ts";
+import {
+	ManagementStore,
+	type CreateMemoryChangeSetInput,
+	type MemoryChangeSetStatus,
+	type TransitionMemoryChangeSetInput,
+} from "./storage/management-store.ts";
+import {
+	LATEST_MEMORY_SCHEMA_VERSION,
+	migrateToVersionEight,
+	migrateToVersionNine,
+	migrateToVersionSeven,
+} from "./storage/migrations.ts";
 import type { ExtractionProgress } from "./domain/extraction-progress.ts";
 import type { ProposedMemoryOperation } from "./extraction/memory-extractor.ts";
 
@@ -374,9 +385,13 @@ interface MemoryRecoveryOperationRow {
 export interface MemoryStoreOptions {
 	databasePath?: string;
 	now?: () => Date;
-	createId?: (prefix: "mem" | "inj" | "ext" | "cand" | "occ" | "evid" | "rec" | "rev" | "job" | "att") => string;
+	createId?: (prefix: MemoryStoreIdPrefix) => string;
 	scope?: MemoryScope;
 }
+
+export type MemoryStoreIdPrefix =
+	| "mem" | "inj" | "ext" | "cand" | "occ" | "evid" | "rec" | "rev"
+	| "job" | "att" | "mcs" | "maud";
 
 function normalizeContent(content: string): string {
 	const normalized = content.trim();
@@ -402,8 +417,9 @@ export class MemoryStore {
 	private readonly db: DatabaseSync;
 	private readonly repositoryPath: string;
 	private readonly now: () => Date;
-	private readonly createId: (prefix: "mem" | "inj" | "ext" | "cand" | "occ" | "evid" | "rec" | "rev" | "job" | "att") => string;
+	private readonly createId: (prefix: MemoryStoreIdPrefix) => string;
 	private readonly extractionStore: ExtractionStore;
+	private readonly managementStore: ManagementStore;
 	readonly scope: MemoryScope;
 	private closed = false;
 
@@ -418,6 +434,7 @@ export class MemoryStore {
 		try {
 			this.initialize();
 			this.extractionStore = new ExtractionStore(this.db, { now: this.now, createId: this.createId });
+			this.managementStore = new ManagementStore(this.db, { now: this.now, createId: this.createId });
 		} catch (error) {
 			this.db.close();
 			this.closed = true;
@@ -443,6 +460,7 @@ export class MemoryStore {
 		if (versionRow.user_version < 6) this.migrateToVersionSix();
 		if (versionRow.user_version < 7) migrateToVersionSeven(this.db);
 		if (versionRow.user_version < 8) migrateToVersionEight(this.db);
+		if (versionRow.user_version < 9) migrateToVersionNine(this.db);
 	}
 
 	private migrateToVersionOne(): void {
@@ -1927,6 +1945,26 @@ export class MemoryStore {
 		operations: readonly ExtractionOperationCommit[];
 	}) {
 		return this.extractionStore.commitJob(input);
+	}
+
+	createMemoryChangeSet(input: CreateMemoryChangeSetInput) {
+		return this.managementStore.createChangeSet(input);
+	}
+
+	getMemoryChangeSet(id: string) {
+		return this.managementStore.getChangeSet(id);
+	}
+
+	listMemoryChangeSets(options?: { status?: MemoryChangeSetStatus; limit?: number }) {
+		return this.managementStore.listChangeSets(options);
+	}
+
+	transitionMemoryChangeSet(input: TransitionMemoryChangeSetInput) {
+		return this.managementStore.transitionChangeSet(input);
+	}
+
+	listMemoryManagementAudit(changeSetId?: string, limit?: number) {
+		return this.managementStore.listAudit(changeSetId, limit);
 	}
 
 	deleteInjectionAudit(id: string): void {
