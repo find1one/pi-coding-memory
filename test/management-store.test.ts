@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { MemoryStore } from "../extensions/coding-memory/memory-store.ts";
@@ -302,4 +305,21 @@ test("MemoryStore migrates to v9 and delegates ChangeSet persistence on its conn
 	});
 	assert.equal(store.listMemoryChangeSets({ status: "awaiting-confirmation" }).length, 1);
 	assert.equal(store.listMemoryManagementAudit(created.id).length, 1);
+});
+
+test("MemoryStore rejects newer schemas and closes management access", (t) => {
+	const directory = mkdtempSync(join(tmpdir(), "pi-memory-v10-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const databasePath = join(directory, "memory.sqlite3");
+	const newer = new DatabaseSync(databasePath);
+	newer.exec("PRAGMA user_version = 10");
+	newer.close();
+	assert.throws(
+		() => new MemoryStore("/workspace/example", { databasePath }),
+		/newer than supported schema 9/iu,
+	);
+
+	const store = new MemoryStore("/workspace/example", { databasePath: ":memory:" });
+	store.close();
+	assert.throws(() => store.listMemoryChangeSets(), /closed|database/iu);
 });
