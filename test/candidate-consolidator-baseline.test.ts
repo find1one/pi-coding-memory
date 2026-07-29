@@ -5,6 +5,7 @@ import {
 	findLikelySecrets,
 	normalizeCandidateText,
 	redactLikelySecrets,
+	reinforceCandidateFingerprint,
 	trigramJaccard,
 } from "../extensions/coding-memory/candidate-consolidator.ts";
 
@@ -14,6 +15,15 @@ test("candidate normalization is Unicode-stable and case-insensitive", () => {
 		candidateFingerprint("project", "workflow", "ＰＮＰＭ， TEST"),
 		candidateFingerprint("project", "workflow", "pnpm test"),
 	);
+});
+
+test("reinforce Candidate identity is based on scope and target, not duplicate content", () => {
+	assert.equal(
+		reinforceCandidateFingerprint("project", "mem-1"),
+		reinforceCandidateFingerprint("project", "mem-1"),
+	);
+	assert.notEqual(reinforceCandidateFingerprint("project", "mem-1"), reinforceCandidateFingerprint("global", "mem-1"));
+	assert.notEqual(reinforceCandidateFingerprint("project", "mem-1"), reinforceCandidateFingerprint("project", "mem-2"));
 });
 
 test("secret detection and redaction remove token bodies", () => {

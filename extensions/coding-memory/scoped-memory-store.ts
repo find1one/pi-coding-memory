@@ -164,6 +164,20 @@ export class ScopedMemoryStore {
 		return this.project.insertMemoryCandidates(extractionRunId, inputs);
 	}
 
+	insertJobMemoryCandidates(extractionJobId: string, inputs: AddMemoryCandidateInput[]): MemoryCandidate[] {
+		for (const input of inputs) {
+			if (input.proposedAction !== "reinforce") continue;
+			const target = input.targetMemoryId ? this.storeFor(input.proposedScope).getMemory(input.targetMemoryId) : undefined;
+			if (!target || target.status !== "active") {
+				throw new Error(`Reinforce Candidate requires an active target: ${input.targetMemoryId ?? "missing"}`);
+			}
+			if (target.scope !== input.proposedScope || target.type !== input.proposedType || target.content !== input.content.trim()) {
+				throw new Error("Reinforce Candidate preview must match its scoped target");
+			}
+		}
+		return this.project.insertJobMemoryCandidates(extractionJobId, inputs);
+	}
+
 	listPendingCandidates(): MemoryCandidate[] {
 		return this.project.listPendingCandidates();
 	}
@@ -198,6 +212,40 @@ export class ScopedMemoryStore {
 		if (candidate.proposedScope === "project") return this.project.acceptProjectMemoryCandidate(id);
 
 		const destination = this.storeFor("global");
+		if (candidate.proposedAction === "reinforce") {
+			const target = candidate.targetMemoryId ? destination.getMemory(candidate.targetMemoryId) : undefined;
+			if (!target || target.status !== "active") {
+				throw new Error(`Reinforce Candidate requires an active target: ${candidate.targetMemoryId ?? "missing"}`);
+			}
+			if (!candidate.extractionJobId) throw new Error("Reinforce Candidate must reference an Extraction Job");
+			for (const occurrence of candidate.occurrences) {
+				if (!occurrence.sourceEntryId || !occurrence.extractionJobId) {
+					throw new Error("Reinforce Candidate occurrence has invalid Job evidence lineage");
+				}
+				destination.addMemoryEvidenceOccurrence({
+					memoryId: target.id,
+					extractionJobId: occurrence.extractionJobId,
+					sourceSessionId: occurrence.sourceSessionId,
+					sourceEntryId: occurrence.sourceEntryId,
+				});
+			}
+			try {
+				this.project.markMemoryCandidateAccepted(id, target.id);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				this.project.recordRecoveryOperation({
+					operationType: "accept_global_candidate",
+					sourceScope: "project",
+					sourceId: id,
+					destinationScope: "global",
+					destinationId: target.id,
+					steps: ["evidence_added", "source_mark_failed"],
+					errorMessage: redactLikelySecrets(message),
+				});
+				throw new Error(`Global reinforce Candidate requires recovery: ${message}`);
+			}
+			return target;
+		}
 		const source = { sessionId: candidate.sourceSessionId, entryId: candidate.sourceEntryId };
 		const memory =
 			candidate.proposedAction === "supersede" && candidate.targetMemoryId

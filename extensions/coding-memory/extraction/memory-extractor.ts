@@ -5,7 +5,6 @@ import { findLikelySecrets, redactLikelySecrets } from "../candidate-consolidato
 import { formatEvidenceBundlePrompt } from "../format.ts";
 import {
 	isMemoryType,
-	type CandidateAction,
 	type MemoryRecord,
 	type MemoryScope,
 	type MemoryType,
@@ -278,7 +277,7 @@ export async function extractMemoryOperations(
 export interface ProposedMemoryCandidate {
 	type: MemoryType;
 	scope: MemoryScope;
-	action: CandidateAction;
+	action: "create" | "supersede";
 	content: string;
 	confidence: number;
 	rationale: string;

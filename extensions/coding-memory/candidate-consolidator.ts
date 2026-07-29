@@ -44,6 +44,12 @@ export function candidateFingerprint(scope: MemoryScope, type: MemoryType, conte
 		.digest("hex");
 }
 
+export function reinforceCandidateFingerprint(scope: MemoryScope, targetMemoryId: string): string {
+	const target = targetMemoryId.trim();
+	if (!target) throw new TypeError("Reinforce target Memory ID must be non-empty");
+	return createHash("sha256").update(`reinforce\n${scope}\n${target}`).digest("hex");
+}
+
 export function findLikelySecrets(value: string): SecretMatch[] {
 	const matches: SecretMatch[] = [];
 	for (const { kind, pattern } of SECRET_PATTERNS) {

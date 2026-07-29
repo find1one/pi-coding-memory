@@ -32,6 +32,34 @@ function createVersionSixFixture(path: string): void {
 			generation_mode TEXT NOT NULL, capture_status TEXT, source_response_timestamp INTEGER,
 			source_response_fingerprint TEXT
 		);
+		CREATE TABLE memory_candidates (
+			id TEXT PRIMARY KEY, extraction_run_id TEXT NOT NULL REFERENCES memory_extraction_runs(id),
+			proposed_type TEXT NOT NULL, proposed_scope TEXT NOT NULL, proposed_action TEXT NOT NULL,
+			target_memory_id TEXT, content TEXT NOT NULL, normalized_fingerprint TEXT NOT NULL,
+			confidence REAL NOT NULL, rationale TEXT NOT NULL, source_session_id TEXT NOT NULL,
+			source_entry_id TEXT, source_excerpt TEXT NOT NULL, related_memory_id TEXT, similarity REAL,
+			status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+			accepted_memory_id TEXT, generation_mode TEXT NOT NULL, source_response_timestamp INTEGER,
+			source_response_fingerprint TEXT
+		);
+		CREATE INDEX memory_candidates_status_created ON memory_candidates(status, created_at);
+		CREATE INDEX memory_candidates_fingerprint ON memory_candidates(normalized_fingerprint, status);
+		CREATE INDEX memory_candidates_source_response ON memory_candidates(source_session_id, source_response_fingerprint);
+		CREATE UNIQUE INDEX memory_candidates_pending_fingerprint
+			ON memory_candidates(normalized_fingerprint) WHERE status = 'pending';
+		CREATE TABLE memory_candidate_occurrences (
+			id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL REFERENCES memory_candidates(id),
+			extraction_run_id TEXT NOT NULL REFERENCES memory_extraction_runs(id), source_session_id TEXT NOT NULL,
+			source_entry_id TEXT, source_excerpt TEXT NOT NULL, source_response_timestamp INTEGER,
+			source_response_fingerprint TEXT, created_at TEXT NOT NULL, expires_at TEXT NOT NULL
+		);
+		CREATE INDEX memory_candidate_occurrences_candidate
+			ON memory_candidate_occurrences(candidate_id, created_at DESC);
+		CREATE TABLE memory_candidate_reviews (
+			id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL,
+			extraction_run_id TEXT NOT NULL REFERENCES memory_extraction_runs(id), outcome TEXT NOT NULL,
+			reason TEXT, accepted_memory_id TEXT, created_at TEXT NOT NULL
+		);
 		INSERT INTO memories VALUES (
 			'mem-old', 'workflow', 'Run pnpm test', 'active', 0, '/workspace/example', NULL,
 			'session-old', 'entry-old', 'user', '2026-07-28T00:00:00.000Z', '2026-07-28T00:00:00.000Z', NULL
@@ -46,10 +74,10 @@ function createVersionSixFixture(path: string): void {
 	db.close();
 }
 
-test("fresh stores create all schema v7 extraction tables", (t) => {
+test("fresh stores retain all schema v7 extraction tables after later migrations", (t) => {
 	const store = new MemoryStore("/workspace/example", { databasePath: ":memory:" });
 	t.after(() => store.close());
-	assert.equal(store.getSchemaVersion(), 7);
+	assert.equal(store.getSchemaVersion(), 8);
 });
 
 test("a populated v6 database upgrades without inferring progress", (t) => {
@@ -58,7 +86,7 @@ test("a populated v6 database upgrades without inferring progress", (t) => {
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	createVersionSixFixture(path);
 	const store = new MemoryStore("/workspace/example", { databasePath: path });
-	assert.equal(store.getSchemaVersion(), 7);
+	assert.equal(store.getSchemaVersion(), 8);
 	assert.equal(store.getMemory("mem-old")?.content, "Run pnpm test");
 	assert.equal(store.getExtractionRun("ext-old")?.turnFingerprint, "old-fingerprint");
 	store.close();

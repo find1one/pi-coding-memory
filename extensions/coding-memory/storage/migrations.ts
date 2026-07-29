@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export const LATEST_MEMORY_SCHEMA_VERSION = 7;
+export const LATEST_MEMORY_SCHEMA_VERSION = 8;
 
 function withImmediateTransaction(db: DatabaseSync, operation: () => void): void {
 	db.exec("BEGIN IMMEDIATE");
@@ -99,4 +99,142 @@ export function migrateToVersionSeven(db: DatabaseSync, beforeVersionCommit?: ()
 		beforeVersionCommit?.();
 		db.exec("PRAGMA user_version = 7");
 	});
+}
+
+export function migrateToVersionEight(db: DatabaseSync, beforeVersionCommit?: () => void): void {
+	const version = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+	if (version >= 8) return;
+	if (version !== 7) throw new Error(`Schema v8 migration requires schema v7, received v${version}`);
+	const foreignKeysEnabled = (db.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys === 1;
+	db.exec("PRAGMA foreign_keys = OFF");
+	try {
+		withImmediateTransaction(db, () => {
+			db.exec(`
+				DROP INDEX IF EXISTS memory_candidate_occurrences_candidate;
+				DROP INDEX IF EXISTS memory_candidates_status_created;
+				DROP INDEX IF EXISTS memory_candidates_fingerprint;
+				DROP INDEX IF EXISTS memory_candidates_source_response;
+				DROP INDEX IF EXISTS memory_candidates_pending_fingerprint;
+
+				ALTER TABLE memory_candidate_occurrences RENAME TO memory_candidate_occurrences_v7;
+				ALTER TABLE memory_candidate_reviews RENAME TO memory_candidate_reviews_v7;
+				ALTER TABLE memory_candidates RENAME TO memory_candidates_v7;
+
+				CREATE TABLE memory_candidates (
+					id TEXT PRIMARY KEY,
+					extraction_run_id TEXT REFERENCES memory_extraction_runs(id) ON DELETE CASCADE,
+					extraction_job_id TEXT REFERENCES extraction_jobs(id) ON DELETE CASCADE,
+					proposed_type TEXT NOT NULL CHECK (proposed_type IN (
+						'general', 'architecture_decision', 'technical_constraint', 'failure',
+						'project_state', 'workflow'
+					)),
+					proposed_scope TEXT NOT NULL CHECK (proposed_scope IN ('project', 'global')),
+					proposed_action TEXT NOT NULL CHECK (proposed_action IN ('create', 'reinforce', 'supersede')),
+					target_memory_id TEXT,
+					content TEXT NOT NULL CHECK (length(trim(content)) > 0),
+					normalized_fingerprint TEXT NOT NULL,
+					confidence REAL NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
+					rationale TEXT NOT NULL,
+					source_session_id TEXT NOT NULL,
+					source_entry_id TEXT,
+					source_excerpt TEXT NOT NULL,
+					related_memory_id TEXT,
+					similarity REAL CHECK (similarity IS NULL OR (similarity >= 0 AND similarity <= 1)),
+					status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted')),
+					created_at TEXT NOT NULL,
+					updated_at TEXT NOT NULL,
+					expires_at TEXT NOT NULL,
+					accepted_memory_id TEXT,
+					generation_mode TEXT NOT NULL DEFAULT 'manual' CHECK (generation_mode IN ('manual', 'inline')),
+					source_response_timestamp INTEGER,
+					source_response_fingerprint TEXT,
+					CHECK ((extraction_run_id IS NULL) <> (extraction_job_id IS NULL))
+				);
+
+				INSERT INTO memory_candidates (
+					id, extraction_run_id, extraction_job_id, proposed_type, proposed_scope, proposed_action,
+					target_memory_id, content, normalized_fingerprint, confidence, rationale, source_session_id,
+					source_entry_id, source_excerpt, related_memory_id, similarity, status, created_at,
+					updated_at, expires_at, accepted_memory_id, generation_mode,
+					source_response_timestamp, source_response_fingerprint
+				)
+				SELECT id, extraction_run_id, NULL, proposed_type, proposed_scope, proposed_action,
+					target_memory_id, content, normalized_fingerprint, confidence, rationale, source_session_id,
+					source_entry_id, source_excerpt, related_memory_id, similarity, status, created_at,
+					updated_at, expires_at, accepted_memory_id, generation_mode,
+					source_response_timestamp, source_response_fingerprint
+				FROM memory_candidates_v7;
+
+				CREATE TABLE memory_candidate_occurrences (
+					id TEXT PRIMARY KEY,
+					candidate_id TEXT NOT NULL REFERENCES memory_candidates(id) ON DELETE CASCADE,
+					extraction_run_id TEXT REFERENCES memory_extraction_runs(id) ON DELETE CASCADE,
+					extraction_job_id TEXT REFERENCES extraction_jobs(id) ON DELETE CASCADE,
+					source_session_id TEXT NOT NULL,
+					source_entry_id TEXT,
+					source_excerpt TEXT NOT NULL,
+					source_response_timestamp INTEGER,
+					source_response_fingerprint TEXT,
+					created_at TEXT NOT NULL,
+					expires_at TEXT NOT NULL,
+					CHECK ((extraction_run_id IS NULL) <> (extraction_job_id IS NULL))
+				);
+				INSERT INTO memory_candidate_occurrences (
+					id, candidate_id, extraction_run_id, extraction_job_id, source_session_id, source_entry_id,
+					source_excerpt, source_response_timestamp, source_response_fingerprint, created_at, expires_at
+				)
+				SELECT id, candidate_id, extraction_run_id, NULL, source_session_id, source_entry_id,
+					source_excerpt, source_response_timestamp, source_response_fingerprint, created_at, expires_at
+				FROM memory_candidate_occurrences_v7;
+
+				CREATE TABLE memory_candidate_reviews (
+					id TEXT PRIMARY KEY,
+					candidate_id TEXT NOT NULL,
+					extraction_run_id TEXT REFERENCES memory_extraction_runs(id) ON DELETE CASCADE,
+					extraction_job_id TEXT REFERENCES extraction_jobs(id) ON DELETE CASCADE,
+					outcome TEXT NOT NULL CHECK (outcome IN ('accepted', 'rejected', 'expired')),
+					reason TEXT,
+					accepted_memory_id TEXT,
+					created_at TEXT NOT NULL,
+					CHECK ((extraction_run_id IS NULL) <> (extraction_job_id IS NULL))
+				);
+				INSERT INTO memory_candidate_reviews (
+					id, candidate_id, extraction_run_id, extraction_job_id, outcome, reason, accepted_memory_id, created_at
+				)
+				SELECT id, candidate_id, extraction_run_id, NULL, outcome, reason, accepted_memory_id, created_at
+				FROM memory_candidate_reviews_v7;
+
+				DROP TABLE memory_candidate_occurrences_v7;
+				DROP TABLE memory_candidate_reviews_v7;
+				DROP TABLE memory_candidates_v7;
+
+				CREATE INDEX memory_candidates_status_created ON memory_candidates(status, created_at);
+				CREATE INDEX memory_candidates_fingerprint ON memory_candidates(normalized_fingerprint, status);
+				CREATE INDEX memory_candidates_source_response
+					ON memory_candidates(source_session_id, source_response_fingerprint);
+				CREATE UNIQUE INDEX memory_candidates_pending_fingerprint
+					ON memory_candidates(normalized_fingerprint) WHERE status = 'pending';
+				CREATE INDEX memory_candidate_occurrences_candidate
+					ON memory_candidate_occurrences(candidate_id, created_at DESC);
+
+				CREATE TABLE memory_evidence_occurrences (
+					id TEXT PRIMARY KEY,
+					memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+					extraction_job_id TEXT NOT NULL,
+					source_session_id TEXT NOT NULL,
+					source_entry_id TEXT NOT NULL,
+					created_at TEXT NOT NULL,
+					UNIQUE (memory_id, extraction_job_id, source_entry_id)
+				);
+				CREATE INDEX memory_evidence_occurrences_memory
+					ON memory_evidence_occurrences(memory_id, created_at DESC);
+			`);
+			const violations = db.prepare("PRAGMA foreign_key_check").all();
+			if (violations.length > 0) throw new Error("Schema v8 migration failed foreign-key validation");
+			beforeVersionCommit?.();
+			db.exec("PRAGMA user_version = 8");
+		});
+	} finally {
+		if (foreignKeysEnabled) db.exec("PRAGMA foreign_keys = ON");
+	}
 }
