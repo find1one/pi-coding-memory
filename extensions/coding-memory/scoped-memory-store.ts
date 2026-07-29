@@ -191,6 +191,18 @@ export class ScopedMemoryStore {
 		return this.project.getMemoryCandidate(id);
 	}
 
+	listAcceptedMemoryCandidates(memoryId: string, scope: MemoryScope): MemoryCandidate[] {
+		return this.project.listAcceptedMemoryCandidates(memoryId, scope);
+	}
+
+	listMemoryEvidenceOccurrences(scope: MemoryScope, memoryId: string) {
+		return this.storeFor(scope).listMemoryEvidenceOccurrences(memoryId);
+	}
+
+	listMemoryInjectionOccurrences(scope: MemoryScope, memoryId: string) {
+		return this.project.listMemoryInjectionOccurrences(memoryId, scope);
+	}
+
 	findPendingCandidateByFingerprint(fingerprint: string): MemoryCandidate | undefined {
 		return this.project.findPendingCandidateByFingerprint(fingerprint);
 	}
@@ -412,6 +424,10 @@ export class ScopedMemoryStore {
 
 	listExtractionOperations(jobId?: string) {
 		return this.project.listExtractionOperations(jobId);
+	}
+
+	listArtifactExtractionOperations(artifactId: string) {
+		return this.project.listArtifactExtractionOperations(artifactId);
 	}
 
 	markExtractionJobRunning(id: string) {

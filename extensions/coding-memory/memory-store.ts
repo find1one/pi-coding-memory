@@ -105,6 +105,19 @@ export interface MemoryUsage {
 	usedInSession: boolean;
 }
 
+export interface MemoryInjectionOccurrence {
+	injectionId: string;
+	memoryId: string;
+	scope: MemoryScope;
+	sessionId: string;
+	sessionEntryId?: string;
+	createdAt: string;
+	position: number;
+	score: number;
+	reasons: readonly string[];
+	estimatedTokens: number;
+}
+
 export interface MemoryCandidate {
 	id: string;
 	extractionRunId?: string;
@@ -161,6 +174,14 @@ export interface AddMemoryEvidenceOccurrenceInput {
 	extractionJobId: string;
 	sourceSessionId: string;
 	sourceEntryId: string;
+}
+
+export interface MemoryArtifactExtractionOperation {
+	readonly jobId: string;
+	readonly operationType: ExtractionOperationCommit["operationType"];
+	readonly resultKind: ExtractionOperationCommit["resultKind"];
+	readonly artifactId: string;
+	readonly evidenceEntryIds: readonly string[];
 }
 
 type CreateMemoryOperation = Extract<ProposedMemoryOperation, { action: "create" }>;
@@ -375,6 +396,27 @@ interface MemoryEvidenceOccurrenceRow {
 	source_session_id: string;
 	source_entry_id: string;
 	created_at: string;
+}
+
+interface MemoryInjectionOccurrenceRow {
+	injection_id: string;
+	memory_id_snapshot: string;
+	scope_snapshot: MemoryScope;
+	session_id: string;
+	session_entry_id: string | null;
+	created_at: string;
+	position: number;
+	score: number;
+	reasons_json: string;
+	estimated_tokens: number;
+}
+
+interface MemoryArtifactExtractionOperationRow {
+	job_id: string;
+	operation_type: ExtractionOperationCommit["operationType"];
+	result_kind: ExtractionOperationCommit["resultKind"];
+	artifact_id: string;
+	evidence_entry_ids_json: string;
 }
 
 interface MemoryRecoveryOperationRow {
@@ -1160,6 +1202,29 @@ export class MemoryStore {
 		}));
 	}
 
+	listMemoryInjectionOccurrences(memoryId: string, scope: MemoryScope): MemoryInjectionOccurrence[] {
+		const rows = this.db.prepare(`
+			SELECT ii.injection_id, ii.memory_id_snapshot, ii.scope_snapshot, i.session_id,
+				i.session_entry_id, i.created_at, ii.position, ii.score, ii.reasons_json, ii.estimated_tokens
+			FROM injection_items ii
+			JOIN injections i ON i.id = ii.injection_id
+			WHERE ii.memory_id_snapshot = ? AND ii.scope_snapshot = ?
+			ORDER BY i.created_at, ii.injection_id, ii.position
+		`).all(memoryId, scope) as unknown as MemoryInjectionOccurrenceRow[];
+		return rows.map((row) => Object.freeze({
+			injectionId: row.injection_id,
+			memoryId: row.memory_id_snapshot,
+			scope: row.scope_snapshot,
+			sessionId: row.session_id,
+			sessionEntryId: row.session_entry_id ?? undefined,
+			createdAt: row.created_at,
+			position: row.position,
+			score: row.score,
+			reasons: Object.freeze(JSON.parse(row.reasons_json) as string[]),
+			estimatedTokens: row.estimated_tokens,
+		}));
+	}
+
 	startExtractionRun(input: StartExtractionRunInput): ExtractionRun | undefined {
 		const timestamp = this.now().toISOString();
 		const id = this.createId("ext");
@@ -1390,6 +1455,15 @@ export class MemoryStore {
 			| MemoryCandidateRow
 			| undefined;
 		return row ? this.toMemoryCandidate(row) : undefined;
+	}
+
+	listAcceptedMemoryCandidates(memoryId: string, scope: MemoryScope): MemoryCandidate[] {
+		const rows = this.db.prepare(`
+			SELECT * FROM memory_candidates
+			WHERE status = 'accepted' AND accepted_memory_id = ? AND proposed_scope = ?
+			ORDER BY created_at, id
+		`).all(memoryId, scope) as unknown as MemoryCandidateRow[];
+		return rows.map((row) => this.toMemoryCandidate(row));
 	}
 
 	listPendingCandidates(): MemoryCandidate[] {
@@ -1813,6 +1887,22 @@ export class MemoryStore {
 
 	listExtractionOperations(jobId?: string) {
 		return this.extractionStore.listOperations(jobId);
+	}
+
+	listArtifactExtractionOperations(artifactId: string): readonly MemoryArtifactExtractionOperation[] {
+		const rows = this.db.prepare(`
+			SELECT job_id, operation_type, result_kind, artifact_id, evidence_entry_ids_json
+			FROM memory_operations
+			WHERE artifact_id = ?
+			ORDER BY job_id, proposal_index, operation_id
+		`).all(artifactId) as unknown as MemoryArtifactExtractionOperationRow[];
+		return rows.map((row) => Object.freeze({
+			jobId: row.job_id,
+			operationType: row.operation_type,
+			resultKind: row.result_kind,
+			artifactId: row.artifact_id,
+			evidenceEntryIds: Object.freeze(JSON.parse(row.evidence_entry_ids_json) as string[]),
+		}));
 	}
 
 	markExtractionJobRunning(id: string) {
