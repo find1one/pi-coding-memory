@@ -225,6 +225,15 @@ export interface AddMemoryCandidateInput {
 	sourceResponseFingerprint?: string;
 }
 
+export interface AddManagedMemoryCandidateInput {
+	operationId: string;
+	proposedType: MemoryType;
+	proposedScope: MemoryScope;
+	content: string;
+	rationale: string;
+	source: MemorySource;
+}
+
 export interface ExtractionRun {
 	id: string;
 	sessionId: string;
@@ -760,6 +769,7 @@ export class MemoryStore {
 	}
 
 	private withTransaction<T>(operation: () => T): T {
+		if (this.db.isTransaction) return operation();
 		this.db.exec("BEGIN IMMEDIATE");
 		try {
 			const result = operation();
@@ -1389,6 +1399,43 @@ export class MemoryStore {
 		return rows.map((row) => this.toMemoryCandidate(row));
 	}
 
+	createManagedMemoryCandidate(input: AddManagedMemoryCandidateInput): MemoryCandidate {
+		return this.withTransaction(() => {
+			const content = normalizeContent(input.content);
+			const fingerprint = candidateFingerprint(input.proposedScope, input.proposedType, content);
+			const existing = this.findPendingCandidateByFingerprint(fingerprint);
+			if (existing) return existing;
+			const sourceSessionId = input.source.sessionId?.trim() || "memory-management";
+			const extractionRun = this.startExtractionRun({
+				sessionId: sourceSessionId,
+				sourceEntryId: input.source.entryId,
+				turnFingerprint: `management:${input.operationId.trim()}`,
+				gateScore: 1,
+				gateReasons: ["explicit-management-proposal"],
+				status: "running",
+				generationMode: "manual",
+			});
+			if (!extractionRun) throw new Error(`Managed Candidate operation already exists: ${input.operationId}`);
+			const expiresAt = new Date(this.now().getTime() + this.getCandidateTtlDays() * 86_400_000).toISOString();
+			const candidate = this.insertMemoryCandidates(extractionRun.id, [{
+				proposedType: input.proposedType,
+				proposedScope: input.proposedScope,
+				proposedAction: "create",
+				content,
+				normalizedFingerprint: fingerprint,
+				confidence: 1,
+				rationale: input.rationale.trim(),
+				sourceSessionId,
+				sourceEntryId: input.source.entryId,
+				sourceExcerpt: "Explicit management proposal",
+				expiresAt,
+				generationMode: "manual",
+			}])[0];
+			this.finishExtractionRun(extractionRun.id, { status: "completed", candidateCount: 1 });
+			return candidate;
+		});
+	}
+
 	findPendingCandidateByFingerprint(fingerprint: string): MemoryCandidate | undefined {
 		const row = this.db
 			.prepare(`
@@ -1965,6 +2012,25 @@ export class MemoryStore {
 
 	listMemoryManagementAudit(changeSetId?: string, limit?: number) {
 		return this.managementStore.listAudit(changeSetId, limit);
+	}
+
+	commitManagedOperations<T>(input: {
+		changeSetId: string;
+		actor: "user" | "memory-llm" | "manual-ui";
+		summary: string;
+		apply: () => T;
+	}) {
+		return this.withTransaction(() => {
+			const result = input.apply();
+			const changeSet = this.managementStore.transitionChangeSet({
+				id: input.changeSetId,
+				expectedStatus: "awaiting-confirmation",
+				status: "committed",
+				actor: input.actor,
+				summary: input.summary,
+			});
+			return { result, changeSet };
+		});
 	}
 
 	deleteInjectionAudit(id: string): void {

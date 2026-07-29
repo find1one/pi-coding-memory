@@ -183,6 +183,10 @@ export class ScopedMemoryStore {
 		return this.project.listPendingCandidates();
 	}
 
+	createManagedMemoryCandidate(input: Parameters<MemoryStore["createManagedMemoryCandidate"]>[0]): MemoryCandidate {
+		return this.project.createManagedMemoryCandidate(input);
+	}
+
 	getMemoryCandidate(id: string): MemoryCandidate | undefined {
 		return this.project.getMemoryCandidate(id);
 	}

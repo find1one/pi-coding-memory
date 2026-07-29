@@ -199,6 +199,7 @@ export class ManagementStore {
 	}
 
 	private transaction<T>(operation: () => T): T {
+		if (this.db.isTransaction) return operation();
 		this.db.exec("BEGIN IMMEDIATE");
 		try {
 			const result = operation();
