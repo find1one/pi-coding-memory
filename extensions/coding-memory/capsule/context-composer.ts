@@ -211,3 +211,38 @@ export function composeCapsuleContext(input: {
 	if (inserted.size !== capsules.length) fail("invalid-coverage", "An active Capsule covers no provider message anchor");
 	return Object.freeze(output);
 }
+
+export interface CapsuleContextMeasurement {
+	readonly rawTokens: number;
+	readonly composedTokens: number;
+	readonly tokenDelta: number;
+	readonly savedTokens: number;
+}
+
+function estimatedTotal(
+	messages: readonly AgentMessage[],
+	estimateMessageTokens: (message: AgentMessage) => number,
+): number {
+	let total = 0;
+	for (const message of messages) {
+		const estimate = estimateMessageTokens(message);
+		if (!Number.isFinite(estimate) || estimate < 0) {
+			throw new TypeError("Context estimator must return a finite non-negative token estimate");
+		}
+		total += Math.ceil(estimate);
+	}
+	return total;
+}
+
+export function measureCapsuleContext(input: {
+	readonly branch: SessionBranchIndex;
+	readonly messages: readonly AgentMessage[];
+	readonly activeCapsules: readonly SessionCapsule[];
+	readonly estimateMessageTokens: (message: AgentMessage) => number;
+}): CapsuleContextMeasurement {
+	const composed = composeCapsuleContext(input);
+	const rawTokens = estimatedTotal(input.messages, input.estimateMessageTokens);
+	const composedTokens = estimatedTotal(composed, input.estimateMessageTokens);
+	const tokenDelta = composedTokens - rawTokens;
+	return Object.freeze({ rawTokens, composedTokens, tokenDelta, savedTokens: -tokenDelta });
+}

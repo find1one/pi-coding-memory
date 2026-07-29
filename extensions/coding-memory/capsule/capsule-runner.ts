@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { redactLikelySecrets } from "../candidate-consolidator.ts";
 import {
 	resolveNormalCapsulePolicy,
@@ -22,6 +23,13 @@ import {
 	type CapsuleBundle,
 	type CapsuleExtractionResult,
 } from "./capsule-extractor.ts";
+import {
+	assessContextPressure,
+	resolveContextPressureAction,
+	type ContextPressureInput,
+	type ContextPressureSnapshot,
+} from "./context-pressure.ts";
+import { measureCapsuleContext } from "./context-composer.ts";
 
 export interface CapsuleRunnerPolicyOptions {
 	readonly recentProtectionEntries?: number;
@@ -41,11 +49,16 @@ export interface CapsuleRunnerDependencies {
 
 export interface CapsuleRunResult {
 	readonly taskId: string;
-	readonly status: "completed" | "completed-without-change" | "waiting-for-extraction" | "failed" | "cancelled";
+	readonly status: "completed" | "completed-without-change" | "waiting-for-extraction" | "authorization-required" | "failed" | "cancelled";
 	readonly code?: string;
 	readonly policyKind: CapsulePolicyDecision["kind"];
 	readonly capsuleId?: string;
 	readonly reused?: boolean;
+	readonly pressure?: ContextPressureSnapshot;
+}
+
+export interface CapsuleContextPressureInput extends ContextPressureInput {
+	readonly estimateMessageTokens: (message: AgentMessage) => number;
 }
 
 interface PreparedGeneration {
@@ -306,6 +319,85 @@ export class CapsuleRunner {
 				policyKind: initial.decision.kind,
 			});
 		}
+	}
+
+	private branchMessages(branch: SessionBranchIndex): readonly AgentMessage[] {
+		const messages: AgentMessage[] = [];
+		for (const entry of branch.entries) {
+			if (entry.entry.type === "message") messages.push(entry.entry.message as AgentMessage);
+		}
+		return Object.freeze(messages);
+	}
+
+	private composedTokens(
+		branch: SessionBranchIndex,
+		activeCapsules: readonly SessionCapsule[],
+		estimateMessageTokens: (message: AgentMessage) => number,
+	): number {
+		const messages = this.branchMessages(branch);
+		try {
+			return measureCapsuleContext({ branch, messages, activeCapsules, estimateMessageTokens }).composedTokens;
+		} catch {
+			return measureCapsuleContext({ branch, messages, activeCapsules: [], estimateMessageTokens }).composedTokens;
+		}
+	}
+
+	async runForContextPressure(
+		task: CapsuleTask,
+		signal: AbortSignal,
+		pressureInput: CapsuleContextPressureInput,
+		commitControl?: Pick<SchedulerTaskControl, "enterCommitGate" | "leaveCommitGate">,
+	): Promise<CapsuleRunResult> {
+		const beforePressure = assessContextPressure(pressureInput);
+		const initialAction = resolveContextPressureAction({ before: beforePressure });
+		if (initialAction.kind === "proceed") {
+			return deepFreeze({
+				taskId: task.id,
+				status: "completed-without-change",
+				code: "context-pressure-below-soft",
+				policyKind: "no-op",
+				pressure: beforePressure,
+			});
+		}
+
+		const initialBranch = this.dependencies.getBranch(task.range.sessionId, task.range.branchId);
+		const initialActive = this.dependencies.store.listActiveCapsules(initialBranch.sessionId, initialBranch.branchId);
+		const beforeComposedTokens = this.composedTokens(initialBranch, initialActive, pressureInput.estimateMessageTokens);
+		const normal = await this.run(task, signal, commitControl);
+		const currentBranch = this.dependencies.getBranch(task.range.sessionId, task.range.branchId);
+		const currentActive = this.dependencies.store.listActiveCapsules(currentBranch.sessionId, currentBranch.branchId);
+		const afterComposedTokens = this.composedTokens(currentBranch, currentActive, pressureInput.estimateMessageTokens);
+		const afterPressure = assessContextPressure({
+			...pressureInput,
+			estimatedContextTokens: Math.max(0, pressureInput.estimatedContextTokens + afterComposedTokens - beforeComposedTokens),
+		});
+		const action = resolveContextPressureAction({ before: beforePressure, afterNormalCapsule: afterPressure });
+		if (action.kind === "emergency-authorization-required") {
+			return deepFreeze({
+				taskId: task.id,
+				status: "authorization-required",
+				code: action.code,
+				policyKind: normal.policyKind,
+				pressure: action.pressure,
+			});
+		}
+		return deepFreeze({ ...normal, pressure: afterPressure });
+	}
+
+	async runScheduledForContextPressure(
+		task: CapsuleTask,
+		control: SchedulerTaskControl,
+		pressureInput: CapsuleContextPressureInput,
+	): Promise<ScheduledTaskResult> {
+		const result = await this.runForContextPressure(task, control.signal, pressureInput, control);
+		if (result.status === "completed" || result.status === "completed-without-change") {
+			return { taskId: task.id, status: "completed", ...(result.code ? { code: result.code } : {}) };
+		}
+		return {
+			taskId: task.id,
+			status: result.status === "cancelled" ? "cancelled" : "failed",
+			...(result.code ? { code: result.code } : {}),
+		};
 	}
 
 	async runScheduled(task: CapsuleTask, control: SchedulerTaskControl): Promise<ScheduledTaskResult> {

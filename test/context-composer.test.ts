@@ -5,6 +5,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
 	composeCapsuleContext,
 	ContextComposerError,
+	measureCapsuleContext,
 } from "../extensions/coding-memory/capsule/context-composer.ts";
 import { indexSessionBranch } from "../extensions/coding-memory/domain/session-turns.ts";
 import type { SessionCapsule } from "../extensions/coding-memory/storage/capsule-store.ts";
@@ -78,6 +79,50 @@ test("multiple non-overlapping Capsules preserve gap order without duplicate raw
 	assert.equal(composed[1], f.messages[2]);
 	assert.equal(composed[2], f.messages[3]);
 	assert.deepEqual(composed.filter((item) => item.role === "custom").map((item) => (item as { details: { capsuleId: string } }).details.capsuleId), ["cap-0-1", "cap-4-5"]);
+});
+
+test("context measurement uses one estimator for exact raw and composed signed totals", () => {
+	const f = fixture();
+	let calls = 0;
+	const measured = measureCapsuleContext({
+		branch: f.branch,
+		messages: f.messages,
+		activeCapsules: [capsule(0, 3)],
+		estimateMessageTokens: (item) => { calls += 1; return item.role === "custom" ? 5 : 10; },
+	});
+	assert.deepEqual(measured, {
+		rawTokens: 60,
+		composedTokens: 25,
+		tokenDelta: -35,
+		savedTokens: 35,
+	});
+	assert.equal(calls, 9);
+	assert.equal(Object.isFrozen(measured), true);
+
+	const larger = measureCapsuleContext({
+		branch: f.branch,
+		messages: f.messages,
+		activeCapsules: [capsule(0, 1)],
+		estimateMessageTokens: (item) => item.role === "custom" ? 30 : 10,
+	});
+	assert.equal(larger.tokenDelta, 10);
+	assert.equal(larger.savedTokens, -10);
+});
+
+test("context measurement reuses the Composer fail-closed safety boundary", () => {
+	const f = fixture();
+	assert.throws(() => measureCapsuleContext({
+		branch: f.branch,
+		messages: f.messages,
+		activeCapsules: [capsule(0, 3), capsule(2, 5)],
+		estimateMessageTokens: () => 1,
+	}), (error: unknown) => error instanceof ContextComposerError && error.code === "overlapping-capsules");
+	assert.throws(() => measureCapsuleContext({
+		branch: f.branch,
+		messages: f.messages,
+		activeCapsules: [],
+		estimateMessageTokens: () => -1,
+	}), /finite non-negative token estimate/u);
 });
 
 function toolFixture() {

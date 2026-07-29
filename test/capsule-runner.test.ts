@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { CapsuleRunner } from "../extensions/coding-memory/capsule/capsule-runner.ts";
 import type { CapsuleExtractionResult, CapsuleSummary } from "../extensions/coding-memory/capsule/capsule-extractor.ts";
 import type { ExtractionProgress } from "../extensions/coding-memory/domain/extraction-progress.ts";
@@ -92,6 +93,80 @@ function oldCapsuleInput(overrides: Partial<CreateCapsuleInput> = {}): CreateCap
 		sources: [{ kind: "direct-entry", entryId: "u1", sequence: 0 }], ...overrides,
 	};
 }
+
+function pressure(estimatedContextTokens = 850) {
+	return {
+		estimatedContextTokens,
+		contextWindowTokens: 1_000,
+		nextCallReserveTokens: 50,
+		estimationErrorRatio: 0,
+		softThresholdRatio: 0.7,
+		hardThresholdRatio: 0.9,
+		estimateMessageTokens: (item: AgentMessage) => item.role === "custom" ? 10 : 100,
+	};
+}
+
+test("below-soft pressure skips the Capsule LLM with stable diagnostics", async (t) => {
+	const f = fixture();
+	t.after(() => f.db.close());
+	const result = await f.runner.runForContextPressure(task(), AbortSignal.timeout(1_000), pressure(500));
+	assert.equal(result.status, "completed-without-change");
+	assert.equal(result.code, "context-pressure-below-soft");
+	assert.equal(result.pressure?.level, "normal");
+	assert.equal(f.extractCalls, 0);
+});
+
+test("soft pressure also runs the Normal Capsule path before continuing", async (t) => {
+	const f = fixture();
+	t.after(() => f.db.close());
+	const result = await f.runner.runForContextPressure(task(), AbortSignal.timeout(1_000), pressure(650));
+	assert.equal(result.status, "completed");
+	assert.equal(result.pressure?.level, "normal");
+	assert.equal(f.extractCalls, 1);
+});
+
+test("hard pressure first creates a safe-prefix Normal Capsule and recomputes relief", async (t) => {
+	const f = fixture();
+	t.after(() => f.db.close());
+	f.setProgress(progress(3));
+	const result = await f.runner.runForContextPressure(task(0, 5), AbortSignal.timeout(1_000), pressure());
+	assert.equal(result.status, "completed");
+	assert.equal(result.policyKind, "safe-prefix");
+	assert.equal(result.pressure?.level, "normal");
+	assert.equal(result.pressure?.estimatedContextTokens, 460);
+	assert.deepEqual(f.store.getCapsule(result.capsuleId!)?.coverage.map((item) => item.entryId), ["u1", "a1", "u2", "a2"]);
+	assert.equal(f.extractCalls, 1);
+});
+
+test("hard pressure requests authorization only after Normal Capsule remains insufficient", async (t) => {
+	const f = fixture();
+	t.after(() => f.db.close());
+	const insufficient = { ...pressure(), estimateMessageTokens: (item: AgentMessage) => item.role === "custom" ? 500 : 100 };
+	const result = await f.runner.runForContextPressure(task(), AbortSignal.timeout(1_000), insufficient);
+	assert.equal(result.status, "authorization-required");
+	assert.equal(result.code, "emergency-authorization-required");
+	assert.equal(result.pressure?.level, "hard-overflow");
+	assert.equal(result.pressure?.estimatedContextTokens, 950);
+	assert.equal(f.extractCalls, 1);
+
+	const control = {
+		signal: AbortSignal.timeout(1_000), candidateOnlyRanges: () => [],
+		enterCommitGate: () => {}, leaveCommitGate: () => {},
+	};
+	const scheduled = await f.runner.runScheduledForContextPressure(task(), control, insufficient);
+	assert.deepEqual(scheduled, { taskId: "task-cap", status: "failed", code: "emergency-authorization-required" });
+});
+
+test("hard pressure with no processed safe prefix requests authorization without LLM work", async (t) => {
+	const f = fixture();
+	t.after(() => f.db.close());
+	f.setProgress(progress(-1));
+	const result = await f.runner.runForContextPressure(task(2, 5), AbortSignal.timeout(1_000), pressure());
+	assert.equal(result.status, "authorization-required");
+	assert.equal(result.code, "emergency-authorization-required");
+	assert.equal(result.policyKind, "waiting-for-extraction");
+	assert.equal(f.extractCalls, 0);
+});
 
 test("ready policy creates and activates one complete Normal Capsule from raw Entries", async (t) => {
 	const f = fixture();
