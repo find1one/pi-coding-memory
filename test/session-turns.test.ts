@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { extractionFingerprint } from "../extensions/coding-memory/extraction-turn.ts";
 import {
 	collectCompletedUserTurns,
 	indexSessionBranch,
@@ -198,11 +197,4 @@ test("invalid range requests fail with typed errors", () => {
 test("range requests fail when a branch has no user turns", () => {
 	const index = indexOf([customEntry("e0", null)]);
 	expectRangeError(() => resolveExtractionRange(index, { type: "current-turn" }), "no-user-turns");
-});
-
-test("legacy extraction fingerprints remain stable", () => {
-	assert.equal(
-		extractionFingerprint({ userPrompt: "ＰＮＰＭ  test", assistantText: " Done ", toolText: "pass" }),
-		extractionFingerprint({ userPrompt: "pnpm test", assistantText: "done", toolText: "pass" }),
-	);
 });

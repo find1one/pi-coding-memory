@@ -1,6 +1,5 @@
-import { extractionRunLabel, type ManagerListRow, MEMORY_FILTERS, type MemoryFilter } from "./memory-manager-model.ts";
+import { extractionJobLabel, type ManagerListRow, MEMORY_FILTERS, type MemoryFilter, type MemoryWorkflowDiagnostics } from "./memory-manager-model.ts";
 import type {
-	ExtractionRun,
 	MemoryCandidate,
 	MemoryRecord,
 	MemoryRecoveryOperation,
@@ -46,9 +45,9 @@ export interface ManagerListMarkdownInput {
 	projectCount: number;
 	globalCount: number;
 	pendingCount: number;
-	autoCaptureEnabled: boolean;
+	autoExtractionEnabled: boolean;
 	tokenBudget: MemoryTokenBudget;
-	latestRun?: ExtractionRun;
+	diagnostics?: MemoryWorkflowDiagnostics;
 	filter: MemoryFilter;
 	query: string;
 	globalError?: string;
@@ -58,11 +57,18 @@ export interface ManagerListMarkdownInput {
 
 export function managerListMarkdown(input: ManagerListMarkdownInput): string {
 	const lines = ["# Memory", "", "保存 Agent 以后需要记住的信息。", ""];
-	lines.push(`**回答摘要：** ${input.autoCaptureEnabled ? "开启" : "关闭"} · 按 \`T\` 切换`, "");
+	lines.push(`**五回合自动整理：** ${input.autoExtractionEnabled ? "开启" : "关闭"} · 按 \`T\` 切换`, "");
 	const budget = MEMORY_TOKEN_BUDGET_OPTIONS.find((option) => option.value === input.tokenBudget)!;
 	lines.push(`**记忆预算：** ${budget.label} · ${budget.value.toLocaleString()} token · 按 \`B\` 切换`, "");
-	if (input.latestRun && input.latestRun.status !== "failed") {
-		lines.push(`_最近处理：${escapeMemoryMarkdown(extractionRunLabel(input.latestRun))}_`, "");
+	if (input.diagnostics) {
+		const { progress, latestJob, activeCount, candidateCount } = input.diagnostics;
+		lines.push(
+			`**Cursor：** ${progress?.processedThroughEntryId ? `\`${escapeMemoryMarkdown(progress.processedThroughEntryId)}\` · sequence ${progress.processedThroughSequence}` : "尚未推进"}`,
+			`**待处理回合：** ${progress?.unprocessedTurnCount ?? 0}`,
+			`**Active：** ${activeCount} · **Candidate：** ${candidateCount}`,
+			"",
+		);
+		if (latestJob && latestJob.status !== "failed") lines.push(`_最近处理：${escapeMemoryMarkdown(extractionJobLabel(latestJob))}_`, "");
 	}
 	if (input.query) lines.push(`**搜索：** ${escapeMemoryMarkdown(input.query)}`, "");
 	if (input.filter !== "all") {
@@ -73,7 +79,7 @@ export function managerListMarkdown(input: ManagerListMarkdownInput): string {
 
 	if (input.rows.length === 0) {
 		if (input.totalItemCount === 0 && input.pendingCount === 0) {
-			lines.push("这里还没有记忆。", "", "> 按 `A` 手动添加；最近回答的摘要也会出现在这里。", "");
+			lines.push("这里还没有记忆。", "", "> 按 `A` 手动添加；批量整理产生的候选也会出现在这里。", "");
 		} else {
 			lines.push("没有符合当前搜索或筛选条件的内容。", "", "> 按 `Esc` 清除当前视图条件。", "");
 		}
@@ -85,7 +91,7 @@ export function managerListMarkdown(input: ManagerListMarkdownInput): string {
 	const groups: Array<{ title: string; rows: ManagerListRow[] }> = [
 		{ title: "恢复", rows: visible.filter((row) => row.kind === "recovery") },
 		{ title: "诊断", rows: visible.filter((row) => row.kind === "diagnostic") },
-		{ title: `最近回答 · 待确认 ${input.pendingCount}`, rows: visible.filter((row) => row.kind === "candidate") },
+		{ title: `待确认 Candidate · ${input.pendingCount}`, rows: visible.filter((row) => row.kind === "candidate") },
 		{
 			title: `当前项目 · ${input.projectCount}`,
 			rows: visible.filter((row) => row.kind === "memory" && row.item.memory.scope === "project"),
@@ -104,7 +110,7 @@ export function managerListMarkdown(input: ManagerListMarkdownInput): string {
 				row.kind === "recovery"
 					? `⚠ 跨库操作待恢复 · ${row.recovery.operationType === "move_memory" ? "移动记忆" : "保存全局候选"}`
 					: row.kind === "diagnostic"
-						? `⚠ ${extractionRunLabel(row.run)}`
+						? `⚠ ${extractionJobLabel(row.diagnostics.latestJob!)}`
 						: row.kind === "candidate"
 							? candidateLine(row.candidate)
 							: memoryLine(row);
@@ -216,7 +222,7 @@ export function recentSuggestionPickerMarkdown(
 	selectedIndex: number,
 	checkedIds: ReadonlySet<string>,
 ): string {
-	const lines = ["# 添加记忆", "", "从最近回答中选择，也可以手动添加。", "", "## 最近回答摘要", ""];
+	const lines = ["# 添加记忆", "", "从待确认 Candidate 中选择，也可以手动添加。", "", "## 待确认 Candidate", ""];
 	for (const [index, candidate] of candidates.entries()) {
 		const checked = checkedIds.has(candidate.id) ? "x" : " ";
 		const row = `[${checked}] ${escapeMemoryMarkdown(memorySummary(candidate.content))}`;
@@ -251,18 +257,24 @@ export function tokenBudgetMarkdown(tokenBudget: MemoryTokenBudget, selectedInde
 	return lines.join("\n");
 }
 
-export function extractionDiagnosticMarkdown(run?: ExtractionRun): string {
-	if (!run) return "# 摘要诊断\n\n诊断记录已经不存在。";
+export function extractionDiagnosticMarkdown(diagnostics?: MemoryWorkflowDiagnostics): string {
+	if (!diagnostics?.latestJob) return "# 整理诊断\n\n诊断记录已经不存在。";
+	const { latestJob: job, latestAttempts: attempts, progress } = diagnostics;
+	const latestAttempt = attempts.at(-1);
 	return [
-		"# 摘要诊断",
+		"# Memory 整理诊断",
 		"",
-		`- **状态：** ${extractionRunLabel(run)}`,
-		`- **方式：** ${run.generationMode === "inline" ? "随回答生成" : "手动提炼"}`,
-		`- **模型：** ${run.modelProvider && run.modelId ? `${run.modelProvider}/${run.modelId}` : "未知"}`,
-		`- **时间：** ${new Date(run.completedAt ?? run.createdAt).toLocaleString()}`,
+		`- **Job：** ${job.status} · \`${job.id}\``,
+		`- **模式：** ${job.mode === "automatic" ? "自动" : "手动审核"}`,
+		`- **范围：** ${job.startEntryId} → ${job.endEntryId}`,
+		`- **Attempt：** ${attempts.length}${latestAttempt ? ` · 最近 ${latestAttempt.status}` : " · 无 LLM 调用"}`,
+		`- **Cursor：** ${progress?.processedThroughEntryId ?? "尚未推进"}`,
+		`- **时间：** ${new Date(job.committedAt ?? job.generatedAt ?? job.updatedAt).toLocaleString()}`,
 		"",
-		run.errorMessage ? `> ${escapeMemoryMarkdown(run.errorMessage)}` : "没有更多错误信息。",
+		latestAttempt?.errorMessage || job.errorMessage
+			? `> ${escapeMemoryMarkdown(latestAttempt?.errorMessage ?? job.errorMessage ?? "")}`
+			: "没有更多错误信息。",
 		"",
-		"可运行 `/memory extract` 重新提炼最近一轮对话。",
+		"可运行 `/memory extract current` 整理当前回合，或 `/memory extract all` 整理全部未处理回合。",
 	].join("\n");
 }

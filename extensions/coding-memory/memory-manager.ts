@@ -22,6 +22,7 @@ import {
 	replacementMemoryOptions,
 	resolveSelectedIndex,
 	selectedKeyAfterRemoval,
+	type MemoryWorkflowDiagnostics,
 } from "./memory-manager-model.ts";
 import {
 	MEMORY_TYPES,
@@ -88,6 +89,7 @@ interface MemoryManagerOptions {
 	ctx: ExtensionCommandContext;
 	source: MemorySource;
 	initialPage?: ManagerPage;
+	workflowIdentity?: { sessionId: string; branchId: string };
 }
 
 const FILTERS = MEMORY_FILTERS;
@@ -99,10 +101,10 @@ Memory 用来保存希望 Agent 在以后的对话中继续遵守的信息。
 ## 快捷键
 
 - \`↑↓\` / \`j/k\` 移动 · \`Enter\` 打开或确认 · \`Esc\` 返回、清除条件或关闭
-- \`A\` 添加或审核最近回答 · \`R\` 打开第一条待确认建议 · \`T\` 切换回答摘要
+- \`A\` 添加或审核候选 · \`R\` 打开第一条待确认建议 · \`T\` 切换五回合自动整理
 - \`B\` 切换记忆预算 · \`/\` 搜索 · \`F\` 筛选 · \`?\` 查看此帮助
 
-主模型会在回答的同时生成少量记忆建议。建议只进入**待确认**，不会自动影响 Agent；你接受后才会成为正式记忆。
+系统每五个真实用户回合批量整理一次。低风险且证据充分的项目记忆可自动生效；其余变更进入**待确认**。
 
 ## 保存在哪里？
 
@@ -136,7 +138,7 @@ const ADVANCED_HELP_MARKDOWN = `## 高级命令
 
 \`/memory supersede|keywords [--global] ...\`
 
-\`/memory auto on|off\` · \`/memory extract\`
+\`/memory auto on|off\` · \`/memory extract [current|recent <count>|all|range <start> <end>]\`
 
 不带 \`--global\` 时，命令只操作当前项目。`;
 
@@ -340,8 +342,19 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 		if (state.page === "queue" && state.reviewIndex >= state.reviewQueue.length) finishReviewQueue();
 		const autoExtractEnabled = store.isAutoExtractEnabled();
 		const tokenBudget = store.getMemoryTokenBudget() as MemoryTokenBudget;
-		const latestExtraction = store.getLatestExtractionRun();
 		const allItems = store.listItems(ctx.sessionManager.getSessionId());
+		const latestJob = store.listRecentExtractionJobs().find((job) =>
+			!options.workflowIdentity ||
+			(job.sessionId === options.workflowIdentity.sessionId && job.branchId === options.workflowIdentity.branchId));
+		const diagnostics: MemoryWorkflowDiagnostics = {
+			progress: options.workflowIdentity
+				? store.getExtractionProgress(options.workflowIdentity.sessionId, options.workflowIdentity.branchId)
+				: undefined,
+			latestJob,
+			latestAttempts: latestJob ? store.listExtractionAttempts(latestJob.id) : [],
+			activeCount: store.listMemories("active").length,
+			candidateCount: pendingCandidates.length,
+		};
 		const ftsQuery = buildFtsQuery(state.query);
 		const ftsMemoryKeys = new Set(
 			ftsQuery ? store.searchFts(ftsQuery).map((item) => `${item.scope}:${item.memoryId}`) : [],
@@ -350,7 +363,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 			items: allItems,
 			candidates: pendingCandidates,
 			recoveries,
-			latestRun: latestExtraction,
+			diagnostics,
 			filter: state.filter,
 			query: state.query,
 			ftsMemoryKeys,
@@ -410,7 +423,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 					);
 					footer = ["↑↓ 选择 · Enter 确认 · Esc 返回选择"];
 				} else if (state.page === "diagnostic") {
-					source = extractionDiagnosticMarkdown(latestExtraction);
+					source = extractionDiagnosticMarkdown(diagnostics);
 					footer = ["Esc 返回 · /memory extract 手动重试"];
 				} else if (state.page === "recovery") {
 					const recovery = selectedRow?.kind === "recovery" ? selectedRow.recovery : undefined;
@@ -429,9 +442,9 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 						projectCount: allItems.filter((item) => item.memory.scope === "project").length,
 						globalCount: allItems.filter((item) => item.memory.scope === "global").length,
 						pendingCount: pendingCandidates.length,
-						autoCaptureEnabled: autoExtractEnabled,
+						autoExtractionEnabled: autoExtractEnabled,
 						tokenBudget,
-						latestRun: latestExtraction,
+						diagnostics,
 						filter: state.filter,
 						query: state.query,
 						globalError: store.globalError,
@@ -691,7 +704,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 			}
 			if (action.type === "toggleAuto") {
 				store.setAutoExtractEnabled(!autoExtractEnabled);
-				ctx.ui.notify(`Memory 回答摘要已${autoExtractEnabled ? "关闭" : "开启"}`, "info");
+				ctx.ui.notify(`Memory 五回合自动整理已${autoExtractEnabled ? "关闭" : "开启"}`, "info");
 				continue;
 			}
 			if (action.type === "setTokenBudget") {

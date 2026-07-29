@@ -350,7 +350,10 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 				const action = actionPart.token;
 				if (!action) {
 					if (ctx.mode !== "tui") ctx.ui.notify(helpText(), "info");
-					else await showMemoryManager({ store: state.store, ctx, source: sourceFromContext(ctx) });
+					else await showMemoryManager({
+						store: state.store, ctx, source: sourceFromContext(ctx),
+						workflowIdentity: { sessionId: state.sessionId, branchId: state.piBranchId },
+					});
 					return;
 				}
 				switch (action) {
