@@ -402,6 +402,14 @@ export class ScopedMemoryStore {
 		return this.project.getExtractionJobByKey(key);
 	}
 
+	listRecentExtractionJobs(limit = 20) {
+		return this.project.listRecentExtractionJobs(limit);
+	}
+
+	listExtractionOperations(jobId?: string) {
+		return this.project.listExtractionOperations(jobId);
+	}
+
 	markExtractionJobRunning(id: string) {
 		return this.project.markExtractionJobRunning(id);
 	}
@@ -441,6 +449,10 @@ export class ScopedMemoryStore {
 
 	putExtractionProgress(progress: ExtractionProgress) {
 		return this.project.putExtractionProgress(progress);
+	}
+
+	commitConfirmedSkip(input: Parameters<MemoryStore["commitConfirmedSkip"]>[0]) {
+		return this.project.commitConfirmedSkip(input);
 	}
 
 	commitExtractionResult(input: {

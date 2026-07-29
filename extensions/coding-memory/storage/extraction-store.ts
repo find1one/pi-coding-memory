@@ -55,6 +55,15 @@ export interface ExtractionOperationCommit {
 	readonly evidenceEntryIds: readonly string[];
 }
 
+export interface ConfirmedSkipIdentity {
+	readonly sessionId: string;
+	readonly branchId: string;
+	readonly startEntryId: string;
+	readonly endEntryId: string;
+	readonly startSequence: number;
+	readonly endSequence: number;
+}
+
 interface JobRow {
 	id: string;
 	extraction_key: string;
@@ -236,6 +245,28 @@ export class ExtractionStore {
 	getJobByKey(key: string): ExtractionJob | undefined {
 		const row = this.db.prepare("SELECT * FROM extraction_jobs WHERE extraction_key = ?").get(key) as JobRow | undefined;
 		return row ? this.jobFromRow(row) : undefined;
+	}
+
+	listRecentJobs(limit = 20): readonly ExtractionJob[] {
+		if (!Number.isInteger(limit) || limit <= 0 || limit > 100) throw new TypeError("Job limit must be between 1 and 100");
+		const rows = this.db.prepare("SELECT * FROM extraction_jobs ORDER BY updated_at DESC, id DESC LIMIT ?")
+			.all(limit) as unknown as JobRow[];
+		return rows.map((row) => this.jobFromRow(row));
+	}
+
+	listOperations(jobId?: string): readonly ExtractionOperationCommit[] {
+		const rows = (jobId
+			? this.db.prepare("SELECT * FROM memory_operations WHERE job_id = ? ORDER BY proposal_index").all(jobId)
+			: this.db.prepare("SELECT * FROM memory_operations ORDER BY created_at, operation_id").all()) as unknown as OperationRow[];
+		return rows.map((row) => Object.freeze({
+			operationId: row.operation_id,
+			proposalIndex: row.proposal_index,
+			proposalFingerprint: row.proposal_fingerprint,
+			operationType: row.operation_type,
+			resultKind: row.result_kind,
+			artifactId: row.artifact_id ?? undefined,
+			evidenceEntryIds: Object.freeze(JSON.parse(row.evidence_entry_ids_json) as string[]),
+		}));
 	}
 
 	claimJob(identity: ExtractionJobIdentity): { job: ExtractionJob; created: boolean } {
@@ -453,6 +484,41 @@ export class ExtractionStore {
 		}
 	}
 
+	private commitGeneratedWithinTransaction(input: {
+		jobId: string;
+		progress: ExtractionProgress;
+		operations: readonly ExtractionOperationCommit[];
+		applyEffects?: () => void;
+		beforeCommitStep?: (step: "operations" | "effects" | "progress" | "job") => void;
+	}): ExtractionJob {
+		const timestamp = this.now().toISOString();
+		for (const operation of input.operations) {
+			this.db.prepare(`
+				INSERT INTO memory_operations (
+					operation_id, job_id, proposal_index, proposal_fingerprint, operation_type,
+					result_kind, artifact_id, evidence_entry_ids_json, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`).run(
+				required(operation.operationId, "Operation ID"), input.jobId, operation.proposalIndex,
+				required(operation.proposalFingerprint, "Proposal fingerprint"), operation.operationType,
+				operation.resultKind, operation.artifactId ?? null,
+				JSON.stringify(operation.evidenceEntryIds), timestamp,
+			);
+		}
+		input.beforeCommitStep?.("operations");
+		input.applyEffects?.();
+		input.beforeCommitStep?.("effects");
+		this.putProgressWithinTransaction(input.progress);
+		input.beforeCommitStep?.("progress");
+		input.beforeCommitStep?.("job");
+		const result = this.db.prepare(`
+			UPDATE extraction_jobs SET status = 'committed', committed_at = ?, updated_at = ?
+			WHERE id = ? AND status = 'generated'
+		`).run(timestamp, timestamp, input.jobId);
+		if (result.changes !== 1) throw new Error(`Generated Extraction Job changed during commit: ${input.jobId}`);
+		return this.getJob(input.jobId)!;
+	}
+
 	commitJob(input: {
 		jobId: string;
 		progress: ExtractionProgress;
@@ -470,33 +536,46 @@ export class ExtractionStore {
 			return current;
 		}
 		if (current.status !== "generated") throw new Error(`Generated Extraction Job not found: ${input.jobId}`);
+		return this.transaction(() => this.commitGeneratedWithinTransaction(input));
+	}
+
+	commitConfirmedSkip(input: { identity: ConfirmedSkipIdentity; progress: ExtractionProgress }): ExtractionJob {
+		const { identity, progress } = input;
+		if (identity.sessionId !== progress.sessionId || identity.branchId !== progress.branchId ||
+			identity.endEntryId !== progress.processedThroughEntryId || identity.endSequence !== progress.processedThroughSequence) {
+			throw new Error("Confirmed Skip identity mismatch");
+		}
+		const contentFingerprint = createHash("sha256").update(JSON.stringify([
+			identity.sessionId, identity.branchId, identity.startEntryId, identity.endEntryId,
+			identity.startSequence, identity.endSequence,
+		])).digest("hex");
+		const jobIdentity: ExtractionJobIdentity = {
+			...identity,
+			mode: "manual-review",
+			contentFingerprint,
+			pipelineVersion: "memory-skip-v1",
+		};
 		return this.transaction(() => {
-			const timestamp = this.now().toISOString();
-			for (const operation of input.operations) {
-				this.db.prepare(`
-					INSERT INTO memory_operations (
-						operation_id, job_id, proposal_index, proposal_fingerprint, operation_type,
-						result_kind, artifact_id, evidence_entry_ids_json, created_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-				`).run(
-					required(operation.operationId, "Operation ID"), input.jobId, operation.proposalIndex,
-					required(operation.proposalFingerprint, "Proposal fingerprint"), operation.operationType,
-					operation.resultKind, operation.artifactId ?? null,
-					JSON.stringify(operation.evidenceEntryIds), timestamp,
-				);
+			const claimed = this.claimJob(jobIdentity).job;
+			const operation: ExtractionOperationCommit = {
+				operationId: `op_skip_${claimed.extractionKey.slice(0, 32)}`,
+				proposalIndex: 0,
+				proposalFingerprint: contentFingerprint,
+				operationType: "ignore",
+				resultKind: "ignored",
+				evidenceEntryIds: Object.freeze([]),
+			};
+			if (claimed.status === "committed") {
+				this.assertCommittedReplay(claimed.id, [operation]);
+				return claimed;
 			}
-			input.beforeCommitStep?.("operations");
-			input.applyEffects?.();
-			input.beforeCommitStep?.("effects");
-			this.putProgressWithinTransaction(input.progress);
-			input.beforeCommitStep?.("progress");
-			input.beforeCommitStep?.("job");
-			const result = this.db.prepare(`
-				UPDATE extraction_jobs SET status = 'committed', committed_at = ?, updated_at = ?
-				WHERE id = ? AND status = 'generated'
-			`).run(timestamp, timestamp, input.jobId);
-			if (result.changes !== 1) throw new Error(`Generated Extraction Job changed during commit: ${input.jobId}`);
-			return this.getJob(input.jobId)!;
+			if (claimed.status !== "pending") throw new Error(`Pending confirmed Skip Job not found: ${claimed.id}`);
+			const timestamp = this.now().toISOString();
+			this.db.prepare(`
+				UPDATE extraction_jobs SET status = 'generated', normalized_proposals_json = '[]',
+					generated_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'
+			`).run(timestamp, timestamp, claimed.id);
+			return this.commitGeneratedWithinTransaction({ jobId: claimed.id, progress, operations: [operation] });
 		});
 	}
 }

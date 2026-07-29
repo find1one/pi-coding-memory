@@ -1742,6 +1742,14 @@ export class MemoryStore {
 		return this.extractionStore.getJobByKey(key);
 	}
 
+	listRecentExtractionJobs(limit = 20) {
+		return this.extractionStore.listRecentJobs(limit);
+	}
+
+	listExtractionOperations(jobId?: string) {
+		return this.extractionStore.listOperations(jobId);
+	}
+
 	markExtractionJobRunning(id: string) {
 		return this.extractionStore.markJobRunning(id);
 	}
@@ -1781,6 +1789,10 @@ export class MemoryStore {
 
 	putExtractionProgress(progress: ExtractionProgress) {
 		return this.extractionStore.putProgress(progress);
+	}
+
+	commitConfirmedSkip(input: Parameters<ExtractionStore["commitConfirmedSkip"]>[0]) {
+		return this.extractionStore.commitConfirmedSkip(input);
 	}
 
 	private candidateFingerprint(effect: Extract<ExtractionArtifactEffect, { kind: "candidate-add" }>): string {
