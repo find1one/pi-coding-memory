@@ -300,9 +300,14 @@ test("abort and generation failures are bounded and preserve the old active Caps
 		taskId: "task-cap", status: "failed", code: "capsule-generation-failed", policyKind: "ready",
 	});
 	assert.equal(f.store.getCapsule("old-cap")?.status, "active");
+	const failedRecords = f.store.listCapsules().filter((capsule) => capsule.status === "failed");
+	assert.equal(failedRecords.length, 1);
+	assert.equal(failedRecords[0].content, undefined);
+	assert.doesNotMatch(failedRecords[0].errorMessage ?? "", /abcdefghijklmnopqrstuvwxyz/u);
 	const controller = new AbortController();
 	controller.abort();
 	assert.equal((await failed.run(task(), controller.signal)).status, "cancelled");
+	assert.equal(f.store.listCapsules().filter((capsule) => capsule.status === "failed").length, 1);
 });
 
 test("LLM work stays outside the mutation lock and Store activation stays inside the commit gate", async (t) => {

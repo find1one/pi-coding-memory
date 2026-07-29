@@ -43,7 +43,8 @@ export interface CapsuleRunnerPolicyOptions {
 }
 
 export interface CapsuleRunnerDependencies {
-	readonly store: Pick<CapsuleStore, "listActiveCapsules" | "createCapsule" | "activateCapsule">;
+	readonly store: Pick<CapsuleStore, "listActiveCapsules" | "createCapsule" | "activateCapsule"> &
+		Partial<Pick<CapsuleStore, "createFailedCapsule">>;
 	readonly getBranch: (sessionId: string, branchId: string) => SessionBranchIndex;
 	readonly getProgress: (sessionId: string, branchId: string) => ExtractionProgress;
 	readonly extract: (bundle: CapsuleBundle, signal: AbortSignal) => Promise<CapsuleExtractionResult>;
@@ -236,6 +237,43 @@ export class CapsuleRunner {
 		]);
 	}
 
+	private recordFailedNormalCapsule(initial: PreparedGeneration, error: unknown): void {
+		if (!this.dependencies.store.createFailedCapsule) return;
+		const errorMessage = redactLikelySecrets(error instanceof Error ? error.message : "Capsule generation failed") || "Capsule generation failed";
+		const contentFingerprint = hash([initial.snapshotFingerprint, this.dependencies.pipelineVersion, "failed", errorMessage]);
+		try {
+			this.dependencies.store.createFailedCapsule({
+				id: `cap_${contentFingerprint.slice(0, 32)}`,
+				sessionId: initial.branch.sessionId,
+				branchId: initial.branch.branchId,
+				mode: initial.decision.range.startSequence === initial.decision.range.endSequence ? "entry" : "range",
+				reason: "normal",
+				sourceQuality: initial.sourceQuality,
+				memoryCoverage: "complete",
+				startEntryId: initial.decision.range.startEntryId,
+				endEntryId: initial.decision.range.endEntryId,
+				startSequence: initial.decision.range.startSequence,
+				endSequence: initial.decision.range.endSequence,
+				content: "",
+				contentFingerprint,
+				pipelineVersion: this.dependencies.pipelineVersion,
+				inputEstimatedTokens: Math.ceil(JSON.stringify(initial.bundle).length / 4),
+				outputEstimatedTokens: 0,
+				requiresReview: false,
+				coverage: initial.decision.range.entries.map((entry) => ({ entryId: entry.entryId, sequence: entry.sequence })),
+				sources: initial.decision.range.entries.map((entry, index): CapsuleSourceRef => ({
+					kind: index === 0 ? "direct-entry" : "effective-entry",
+					entryId: entry.entryId,
+					sequence: entry.sequence,
+				})),
+				errorCategory: "generation-failed",
+				errorMessage,
+			});
+		} catch {
+			// Preserve the primary generation failure and existing active Capsule.
+		}
+	}
+
 	async run(
 		task: CapsuleTask,
 		signal: AbortSignal,
@@ -279,7 +317,7 @@ export class CapsuleRunner {
 			extracted = await this.dependencies.extract(initial.bundle, signal);
 			signal.throwIfAborted();
 		} catch (error) {
-			redactLikelySecrets(error instanceof Error ? error.message : "Capsule generation failed");
+			if (!signal.aborted) this.recordFailedNormalCapsule(initial, error);
 			return deepFreeze({
 				taskId: task.id,
 				status: signal.aborted ? "cancelled" : "failed",

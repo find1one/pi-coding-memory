@@ -347,7 +347,17 @@ export function tokenBudgetMarkdown(tokenBudget: MemoryTokenBudget, selectedInde
 }
 
 export function extractionDiagnosticMarkdown(diagnostics?: MemoryWorkflowDiagnostics): string {
-	if (!diagnostics?.latestJob) return "# 整理诊断\n\n诊断记录已经不存在。";
+	if (!diagnostics) return "# 整理诊断\n\n诊断记录已经不存在。";
+	if (!diagnostics.latestJob) {
+		return [
+			"# Memory Workflow 诊断",
+			"",
+			`- **Scheduler：** ${diagnostics.scheduler?.state ?? "unknown"} · ${diagnostics.scheduler?.tasks.length ?? 0} Task`,
+			`- **Fallback：** ${diagnostics.fallback?.code ?? "无"}`,
+			`- **Capsule 异常：** ${diagnostics.capsules?.length ?? 0}`,
+			...(diagnostics.capsules ?? []).map((capsule) => `  - ${capsule.id} · ${capsule.status} · ${capsule.memoryCoverage}`),
+		].join("\n");
+	}
 	const { latestJob: job, latestAttempts: attempts, progress } = diagnostics;
 	const latestAttempt = attempts.at(-1);
 	return [
@@ -358,6 +368,9 @@ export function extractionDiagnosticMarkdown(diagnostics?: MemoryWorkflowDiagnos
 		`- **范围：** ${job.startEntryId} → ${job.endEntryId}`,
 		`- **Attempt：** ${attempts.length}${latestAttempt ? ` · 最近 ${latestAttempt.status}` : " · 无 LLM 调用"}`,
 		`- **Cursor：** ${progress?.processedThroughEntryId ?? "尚未推进"}`,
+		`- **Scheduler：** ${diagnostics.scheduler?.state ?? "unknown"} · ${diagnostics.scheduler?.tasks.length ?? 0} Task`,
+		`- **Fallback：** ${diagnostics.fallback?.code ?? "无"}`,
+		`- **Capsule 异常：** ${diagnostics.capsules?.length ?? 0}`,
 		`- **时间：** ${new Date(job.committedAt ?? job.generatedAt ?? job.updatedAt).toLocaleString()}`,
 		"",
 		latestAttempt?.errorMessage || job.errorMessage

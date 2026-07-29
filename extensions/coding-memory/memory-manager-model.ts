@@ -4,10 +4,9 @@ import type {
 	MemoryRecoveryOperation,
 	MemoryScope,
 } from "./memory-store.ts";
-import type { ExtractionProgress } from "./domain/extraction-progress.ts";
-import type { ExtractionAttempt, ExtractionJob } from "./storage/extraction-store.ts";
 import type { MemoryListItem } from "./scoped-memory-store.ts";
 import type { MemoryAssistantTranscriptEntry } from "./management/memory-assistant.ts";
+import type { WorkflowDiagnostics } from "./workflow/workflow-diagnostics.ts";
 
 export type MemoryFilter = "all" | "pending" | "project" | "global" | "pinned" | "disabled" | "superseded" | "session";
 
@@ -46,16 +45,10 @@ export function replacementMemoryOptions(
 		.filter((memory) => memory.status === "active" && !(memory.scope === source.scope && memory.id === source.id));
 }
 
-export interface MemoryWorkflowDiagnostics {
-	readonly progress?: ExtractionProgress;
-	readonly latestJob?: ExtractionJob;
-	readonly latestAttempts: readonly ExtractionAttempt[];
-	readonly activeCount: number;
-	readonly candidateCount: number;
-}
+export type MemoryWorkflowDiagnostics = WorkflowDiagnostics;
 
 export function isActionableWorkflow(diagnostics?: MemoryWorkflowDiagnostics): diagnostics is MemoryWorkflowDiagnostics {
-	return diagnostics?.latestJob?.status === "failed";
+	return (diagnostics?.actionableReasons?.length ?? 0) > 0 || diagnostics?.latestJob?.status === "failed";
 }
 
 function candidateMatches(candidate: MemoryCandidate, query: string): boolean {

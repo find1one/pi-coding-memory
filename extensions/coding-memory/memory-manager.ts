@@ -38,6 +38,11 @@ import {
 	type MemoryMutationCommitResult,
 	MemoryMutationCoordinator,
 } from "./management/mutation-coordinator.ts";
+import {
+	buildWorkflowDiagnostics,
+	type WorkflowFallbackDiagnostic,
+} from "./workflow/workflow-diagnostics.ts";
+import type { SchedulerLifecycleSnapshot } from "./workflow/task-scheduler.ts";
 import { buildFtsQuery, MEMORY_TOKEN_BUDGET_OPTIONS, type MemoryTokenBudget } from "./retrieval.ts";
 import type { MemoryListItem, ScopedMemoryStore } from "./scoped-memory-store.ts";
 import type { MemoryChangeSet } from "./storage/management-store.ts";
@@ -100,6 +105,8 @@ interface MemoryManagerOptions {
 	source: MemorySource;
 	initialPage?: ManagerPage;
 	workflowIdentity?: { sessionId: string; branchId: string };
+	workflowScheduler?: () => SchedulerLifecycleSnapshot;
+	workflowFallback?: () => WorkflowFallbackDiagnostic | undefined;
 	createAssistant?: () => MemoryAssistant;
 }
 
@@ -441,15 +448,21 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 		const latestJob = store.listRecentExtractionJobs().find((job) =>
 			!options.workflowIdentity ||
 			(job.sessionId === options.workflowIdentity.sessionId && job.branchId === options.workflowIdentity.branchId));
-		const diagnostics: MemoryWorkflowDiagnostics = {
+		const diagnostics: MemoryWorkflowDiagnostics = buildWorkflowDiagnostics({
+			scheduler: options.workflowScheduler?.(),
 			progress: options.workflowIdentity
 				? store.getExtractionProgress(options.workflowIdentity.sessionId, options.workflowIdentity.branchId)
 				: undefined,
 			latestJob,
 			latestAttempts: latestJob ? store.listExtractionAttempts(latestJob.id) : [],
+			capsules: store.project.listCapsules({
+				...(options.workflowIdentity ? options.workflowIdentity : {}),
+				limit: 100,
+			}),
+			fallback: options.workflowFallback?.(),
 			activeCount: store.listMemories("active").length,
 			candidateCount: pendingCandidates.length,
-		};
+		});
 		const ftsQuery = buildFtsQuery(state.query);
 		const ftsMemoryKeys = new Set(
 			ftsQuery ? store.searchFts(ftsQuery).map((item) => `${item.scope}:${item.memoryId}`) : [],

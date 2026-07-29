@@ -63,6 +63,7 @@ import {
 import { buildFtsQuery, type RetrievalSelection, selectMemories } from "./retrieval.ts";
 import { ScopedMemoryStore } from "./scoped-memory-store.ts";
 import { MemoryTaskScheduler, type ScheduledTaskResult, type SchedulerTaskControl } from "./workflow/task-scheduler.ts";
+import type { WorkflowFallbackDiagnostic } from "./workflow/workflow-diagnostics.ts";
 import { tasksFromIntent } from "./workflow/workflow-controller.ts";
 
 const AUDIT_ENTRY_TYPE = "coding-memory-injection";
@@ -104,6 +105,7 @@ interface RuntimeState {
 	promptExcerpt?: string;
 	readonly pressureByTaskId: Map<string, CapsuleContextPressureInput>;
 	readonly emergencyByTaskId: Map<string, EmergencyAuthorizationRequest>;
+	workflowFallback?: WorkflowFallbackDiagnostic;
 	accepting: boolean;
 	closed: boolean;
 }
@@ -237,6 +239,7 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 				state.pressureByTaskId.delete(task.id);
 				const result = await state.capsuleRunner.runForContextPressure(task, control.signal, pressure, control);
 				if (result.authorizationRequest) state.emergencyByTaskId.set(task.id, result.authorizationRequest);
+				state.workflowFallback = result.code ? { code: result.code, taskId: task.id } : undefined;
 				if (result.status === "completed" || result.status === "completed-without-change") {
 					return { taskId: task.id, status: "completed", ...(result.code ? { code: result.code } : {}) };
 				}
@@ -465,6 +468,8 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 							await showMemoryManager({
 								store: state.store, coordinator: state.coordinator, ctx, source: sourceFromContext(ctx),
 								workflowIdentity: { sessionId: state.sessionId, branchId: state.piBranchId },
+								workflowScheduler: () => state.scheduler.lifecycleSnapshot(),
+								workflowFallback: () => state.workflowFallback,
 								createAssistant,
 							});
 						} finally {
@@ -659,6 +664,7 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 				state.emergencyByTaskId.delete(authorization.taskId);
 				const warning = emergencyAuthorizationMarkdown(authorization);
 				if (!ctx.hasUI) {
+					state.workflowFallback = { code: "emergency-authorization-required", taskId: authorization.taskId };
 					state.capsuleRunner.discardEmergencyAuthorization(authorization.id);
 					ctx.ui.notify(`Emergency Capsule authorization required; current call stopped.\n${warning}`, "error");
 					ctx.abort();
@@ -666,6 +672,7 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 				}
 				const confirmed = await ctx.ui.confirm("一次性授权 Emergency Capsule？", warning);
 				if (!confirmed) {
+					state.workflowFallback = { code: "emergency-authorization-declined", taskId: authorization.taskId };
 					state.capsuleRunner.discardEmergencyAuthorization(authorization.id);
 					ctx.ui.notify("Emergency Capsule 未授权；当前调用已停止。", "warning");
 					ctx.abort();
@@ -682,8 +689,10 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 					emergencyTask, authorization.id, AbortSignal.timeout(45_000),
 				);
 				if (emergency.status === "completed") {
+					state.workflowFallback = undefined;
 					ctx.ui.notify(`Emergency Capsule ${emergency.capsuleId} 已激活；Memory coverage 仍待补提取。`, "warning");
 				} else {
+					state.workflowFallback = { code: emergency.code ?? emergency.status, taskId: authorization.taskId };
 					ctx.ui.notify(`Emergency Capsule 失败：${emergency.code ?? emergency.status}；当前调用已停止。`, "error");
 					ctx.abort();
 				}

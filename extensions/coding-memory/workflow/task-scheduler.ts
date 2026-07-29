@@ -80,6 +80,12 @@ export interface SchedulerTaskControl {
 }
 
 export type MemoryTaskExecutor = (task: MemoryTask, control: SchedulerTaskControl) => Promise<ScheduledTaskResult>;
+export type SchedulerLifecycleState = "accepting" | "shutting-down" | "closed";
+
+export interface SchedulerLifecycleSnapshot {
+	readonly state: SchedulerLifecycleState;
+	readonly tasks: readonly MemoryTask[];
+}
 
 interface ScheduledRecord {
 	task: MemoryTask;
@@ -126,7 +132,8 @@ export class MemoryTaskScheduler {
 	private readonly resultsById = new Map<string, ScheduledTaskResult>();
 	private current?: ScheduledRecord;
 	private draining?: Promise<void>;
-	private shuttingDown = false;
+	private lifecycle: SchedulerLifecycleState = "accepting";
+	private shutdownPromise?: Promise<void>;
 
 	constructor(execute: MemoryTaskExecutor) {
 		this.execute = execute;
@@ -193,11 +200,7 @@ export class MemoryTaskScheduler {
 	enqueue(task: MemoryTask): Promise<ScheduledTaskResult> {
 		const known = this.promisesById.get(task.id);
 		if (known) return known;
-		if (this.shuttingDown) {
-			const result = Promise.resolve({ taskId: task.id, status: "cancelled" as const });
-			this.promisesById.set(task.id, result);
-			return result;
-		}
+		if (this.lifecycle !== "accepting") throw new Error("Memory task scheduler is shutting down");
 		if (task.type === "extraction") {
 			const merged = this.mergeExtraction(task);
 			if (merged) return this.alias(merged, task.id);
@@ -279,13 +282,18 @@ export class MemoryTaskScheduler {
 		return this.draining;
 	}
 
-	async shutdown(): Promise<void> {
-		this.shuttingDown = true;
-		for (const record of [...this.queue]) this.cancel(record.task.id);
-		if (this.current && this.current.commitDepth === 0) {
-			this.current.controller.abort(new Error("Memory task scheduler shutdown"));
-		}
-		await this.draining;
+	shutdown(): Promise<void> {
+		if (this.shutdownPromise) return this.shutdownPromise;
+		this.lifecycle = "shutting-down";
+		this.shutdownPromise = (async () => {
+			for (const record of [...this.queue]) this.cancel(record.task.id);
+			if (this.current && this.current.commitDepth === 0) {
+				this.current.controller.abort(new Error("Memory task scheduler shutdown"));
+			}
+			await this.draining;
+			this.lifecycle = "closed";
+		})();
+		return this.shutdownPromise;
 	}
 
 	snapshot(): readonly MemoryTask[] {
@@ -293,5 +301,9 @@ export class MemoryTaskScheduler {
 			...(this.current ? [this.current.task] : []),
 			...this.queue.filter((record) => record.state !== "done").map((record) => record.task),
 	]);
+	}
+
+	lifecycleSnapshot(): SchedulerLifecycleSnapshot {
+		return Object.freeze({ state: this.lifecycle, tasks: this.snapshot() });
 	}
 }
