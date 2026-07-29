@@ -125,15 +125,14 @@ function toolPairs(branch: SessionBranchIndex): {
 	return { calls, results };
 }
 
-function assertToolBoundary(branch: SessionBranchIndex, capsule: SessionCapsule): void {
-	const covered = (sequence: number | undefined) => sequence !== undefined && sequence >= capsule.startSequence && sequence <= capsule.endSequence;
+function assertToolBoundaries(branch: SessionBranchIndex, capsuleBySequence: ReadonlyMap<number, SessionCapsule>): void {
 	const pairs = toolPairs(branch);
 	for (const [callId, callSequence] of pairs.calls) {
-		const callCovered = covered(callSequence);
-		const resultCovered = covered(pairs.results.get(callId));
-		if (capsule.mode === "entry" && resultCovered && !callCovered) continue;
-		if (callCovered !== resultCovered || (capsule.mode === "entry" && callCovered)) {
-			fail("unsafe-tool-boundary", `Capsule ${capsule.id} would split tool call ${callId}`);
+		const callCapsule = capsuleBySequence.get(callSequence);
+		const resultCapsule = capsuleBySequence.get(pairs.results.get(callId) ?? -1);
+		if (!callCapsule && resultCapsule?.mode === "entry") continue;
+		if (callCapsule !== resultCapsule || callCapsule?.mode === "entry") {
+			fail("unsafe-tool-boundary", `Capsule ${(callCapsule ?? resultCapsule)?.id ?? "unknown"} would split tool call ${callId}`);
 		}
 	}
 }
@@ -193,7 +192,6 @@ export function composeCapsuleContext(input: {
 	const capsules = [...input.activeCapsules].sort((left, right) => left.startSequence - right.startSequence || left.id.localeCompare(right.id));
 	for (const [index, capsule] of capsules.entries()) {
 		assertCoverage(input.branch, capsule);
-		assertToolBoundary(input.branch, capsule);
 		const previous = capsules[index - 1];
 		if (previous && previous.endSequence >= capsule.startSequence) {
 			fail("overlapping-capsules", `Active Capsules ${previous.id} and ${capsule.id} overlap`);
@@ -207,6 +205,7 @@ export function composeCapsuleContext(input: {
 			capsuleBySequence.set(sequence, capsule);
 		}
 	}
+	assertToolBoundaries(input.branch, capsuleBySequence);
 	const inserted = new Set<string>();
 	const output: AgentMessage[] = [];
 	for (const [messageIndex, entry] of messageRefs.entries()) {
