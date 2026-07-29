@@ -28,8 +28,9 @@ import {
 	type InjectionAuditEntryData,
 	promptExcerpt,
 } from "./format.ts";
-import { memoryHelpText, showMemoryManager } from "./memory-manager.ts";
+import { memoryHelpText, reviewAndCommitMemoryOperations, showMemoryManager } from "./memory-manager.ts";
 import {
+	MemoryMutationCoordinator,
 	SerialMemoryMutationLock,
 	type MemoryMutationLock,
 } from "./management/mutation-coordinator.ts";
@@ -69,6 +70,7 @@ interface RuntimeState {
 	readonly runner: ExtractionRunner;
 	readonly scheduler: MemoryTaskScheduler;
 	readonly mutationLock: MemoryMutationLock;
+	readonly coordinator: MemoryMutationCoordinator;
 	ctx: ExtensionContext;
 	gitBranch?: string;
 	selection?: RetrievalSelection;
@@ -254,6 +256,7 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 				}
 				const store = new ScopedMemoryStore({ project: projectStore, global: globalStore, globalError });
 				const mutationLock = dependencies.createMutationLock?.() ?? new SerialMemoryMutationLock();
+				const coordinator = new MemoryMutationCoordinator({ store, lock: mutationLock });
 				let state!: RuntimeState;
 				const runner = new ExtractionRunner({
 					store,
@@ -275,7 +278,7 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 				state = {
 					store, sessionId: ctx.sessionManager.getSessionId(),
 					piBranchId: "root",
-					runner, scheduler, mutationLock, ctx,
+					runner, scheduler, mutationLock, coordinator, ctx,
 					gitBranch: await currentGitBranch(ctx.cwd), accepting: true, closed: false,
 				};
 				runtime = state;
@@ -359,7 +362,7 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 				if (!action) {
 					if (ctx.mode !== "tui") ctx.ui.notify(helpText(), "info");
 					else await showMemoryManager({
-						store: state.store, ctx, source: sourceFromContext(ctx),
+						store: state.store, coordinator: state.coordinator, ctx, source: sourceFromContext(ctx),
 						workflowIdentity: { sessionId: state.sessionId, branchId: state.piBranchId },
 					});
 					return;
@@ -379,7 +382,12 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 					case "help": ctx.ui.notify(memoryHelpText(), "info"); return;
 					case "add": {
 						const parsed = parseNewMemory(actionPart.rest, state, ctx);
-						ctx.ui.notify(`Added ${state.store.addMemory(parsed.scope, parsed.input).id}`, "info"); return;
+						const result = await reviewAndCommitMemoryOperations({
+							coordinator: state.coordinator, ctx,
+							operations: [{ kind: "create-memory", scope: parsed.scope, ...parsed.input }],
+						});
+						const memory = result?.status === "committed" ? result.results?.[0] as { id?: string } : undefined;
+						if (memory?.id) ctx.ui.notify(`Added ${memory.id}`, "info"); return;
 					}
 					case "list": {
 						const parsed = parseScopeFlags(actionPart.rest);
@@ -394,32 +402,54 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 					}
 					case "edit": {
 						const parsed = parseScopeFlags(actionPart.rest); const id = takeToken(parsed.rest);
-						ctx.ui.notify(`Updated ${state.store.editMemory(parsed.scope, id.token, id.rest).id}`, "info"); return;
+						const result = await reviewAndCommitMemoryOperations({
+							coordinator: state.coordinator, ctx,
+							operations: [{ kind: "edit-memory", scope: parsed.scope, memoryId: id.token, content: id.rest }],
+						});
+						if (result?.status === "committed") ctx.ui.notify(`Updated ${id.token}`, "info"); return;
 					}
 					case "pin": case "unpin": {
-						const parsed = parseScopeFlags(actionPart.rest); const memory = state.store.setPinned(parsed.scope, parsed.rest, action === "pin");
-						ctx.ui.notify(`${memory.id} ${memory.pinned ? "pinned" : "unpinned"}`, "info"); return;
+						const parsed = parseScopeFlags(actionPart.rest);
+						const result = await reviewAndCommitMemoryOperations({
+							coordinator: state.coordinator, ctx,
+							operations: [{ kind: "set-pinned", scope: parsed.scope, memoryId: parsed.rest, pinned: action === "pin" }],
+						});
+						if (result?.status === "committed") ctx.ui.notify(`${parsed.rest} ${action === "pin" ? "pinned" : "unpinned"}`, "info"); return;
 					}
 					case "disable": case "enable": {
-						const parsed = parseScopeFlags(actionPart.rest); const memory = state.store.setStatus(parsed.scope, parsed.rest, action === "enable" ? "active" : "disabled");
-						ctx.ui.notify(`${memory.id} is now ${memory.status}`, "info"); return;
+						const parsed = parseScopeFlags(actionPart.rest); const status = action === "enable" ? "active" : "disabled";
+						const result = await reviewAndCommitMemoryOperations({
+							coordinator: state.coordinator, ctx,
+							operations: [{ kind: "set-status", scope: parsed.scope, memoryId: parsed.rest, status }],
+						});
+						if (result?.status === "committed") ctx.ui.notify(`${parsed.rest} is now ${status}`, "info"); return;
 					}
 					case "supersede": {
 						const parsed = parseScopeFlags(actionPart.rest); const id = takeToken(parsed.rest);
 						const next = parseNewMemory(`${parsed.scope === "global" ? "--global " : parsed.branchScoped ? "--branch " : ""}${id.rest}`, state, ctx);
-						ctx.ui.notify(`Superseded ${id.token} with ${state.store.supersedeMemory(parsed.scope, id.token, next.input).id}`, "info"); return;
+						const result = await reviewAndCommitMemoryOperations({
+							coordinator: state.coordinator, ctx,
+							operations: [{ kind: "supersede-memory", scope: parsed.scope, memoryId: id.token, replacement: next.input }],
+						});
+						if (result?.status === "committed") ctx.ui.notify(`Superseded ${id.token}`, "info"); return;
 					}
 					case "delete": {
-						if (!ctx.hasUI) throw new Error("Deleting memory requires interactive confirmation");
 						const parsed = parseScopeFlags(actionPart.rest);
 						if (!state.store.getMemory(parsed.scope, parsed.rest)) throw new Error(`Memory not found in ${parsed.scope}: ${parsed.rest || "(missing)"}`);
-						if (await ctx.ui.confirm("Delete memory?", `${parsed.rest} will be permanently deleted.`)) state.store.deleteMemory(parsed.scope, parsed.rest);
+						await reviewAndCommitMemoryOperations({
+							coordinator: state.coordinator, ctx,
+							operations: [{ kind: "delete-memory", scope: parsed.scope, memoryId: parsed.rest }],
+						});
 						return;
 					}
 					case "keywords": {
 						const parsed = parseScopeFlags(actionPart.rest); const id = takeToken(parsed.rest);
-						const memory = state.store.setKeywords(parsed.scope, id.token, id.rest.split(","));
-						ctx.ui.notify(`Updated keywords for ${memory.id}: ${memory.keywords.join(", ") || "(none)"}`, "info"); return;
+						const keywords = id.rest.split(",");
+						const result = await reviewAndCommitMemoryOperations({
+							coordinator: state.coordinator, ctx,
+							operations: [{ kind: "set-keywords", scope: parsed.scope, memoryId: id.token, keywords }],
+						});
+						if (result?.status === "committed") ctx.ui.notify(`Updated keywords for ${id.token}`, "info"); return;
 					}
 					default: throw new Error(`Unknown memory action: ${action}. Run /memory to open the manager.`);
 				}

@@ -11,7 +11,7 @@ function assistant(id: string, parentId: string, text: string): SessionEntry {
 	} as SessionEntry;
 }
 
-function harness(options: { selections?: string[]; confirmations?: boolean[] } = {}) {
+function harness(options: { selections?: string[]; confirmations?: boolean[]; strongConfirmations?: boolean[] } = {}) {
 	const handlers = new Map<string, (...args: any[]) => any>();
 	const commands = new Map<string, (args: string, ctx: any) => Promise<void>>();
 	const entries: SessionEntry[] = [];
@@ -26,6 +26,7 @@ function harness(options: { selections?: string[]; confirmations?: boolean[] } =
 		ui: {
 			notify: (message: string) => { notifications.push(message); },
 			select: async () => options.selections?.shift(), confirm: async () => options.confirmations?.shift() ?? false,
+			input: async (_title: string, placeholder: string) => options.strongConfirmations?.shift() === false ? "cancel" : placeholder,
 		},
 	};
 	const pi = {
@@ -36,6 +37,44 @@ function harness(options: { selections?: string[]; confirmations?: boolean[] } =
 	};
 	return { handlers, commands, entries, notifications, context, pi };
 }
+
+test("mutation subcommands use reviewed ChangeSets and never bypass cancellation", async (t) => {
+	const project = createTestMemoryStore();
+	const app = harness({ confirmations: [true, false] });
+	createCodingMemoryExtension({
+		createProjectStore: () => project,
+		createGlobalStore: () => undefined,
+	})(app.pi as never);
+	t.after(async () => app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context));
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	await app.commands.get("memory")?.("add workflow Remember this", app.context);
+	const memory = project.listMemories()[0];
+	assert.equal(memory?.content, "Remember this");
+	assert.equal(project.listMemoryChangeSets()[0]?.status, "committed");
+	await app.commands.get("memory")?.(`edit ${memory.id} Cancelled edit`, app.context);
+	assert.equal(project.getMemory(memory.id)?.content, "Remember this");
+	assert.deepEqual(new Set(project.listMemoryChangeSets().map((change) => change.status)), new Set(["committed", "rejected"]));
+});
+
+test("strong delete requires the typed phrase and non-interactive mutation is rejected", async (t) => {
+	const project = createTestMemoryStore();
+	const memory = project.addMemory({ type: "workflow", content: "Keep", source: {} });
+	const app = harness({ strongConfirmations: [false, true] });
+	createCodingMemoryExtension({ createProjectStore: () => project, createGlobalStore: () => undefined })(app.pi as never);
+	t.after(async () => app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context));
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	await app.commands.get("memory")?.(`delete ${memory.id}`, app.context);
+	assert.equal(project.getMemory(memory.id)?.content, "Keep");
+	await app.commands.get("memory")?.(`delete ${memory.id}`, app.context);
+	assert.equal(project.getMemory(memory.id), undefined);
+
+	const second = project.addMemory({ type: "workflow", content: "Second", source: {} });
+	app.context.hasUI = false;
+	app.context.mode = "print";
+	await app.commands.get("memory")?.(`pin ${second.id}`, app.context);
+	assert.equal(project.getMemory(second.id)?.pinned, false);
+	assert.equal(project.listMemoryChangeSets().some((change) => change.status === "rejected"), true);
+});
 
 test("lifecycle uses one five-turn Extraction pipeline and registers no Sidecar handlers", async (t) => {
 	const project = createTestMemoryStore();

@@ -1,7 +1,6 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Key, Markdown, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
-import { candidateFingerprint } from "./candidate-consolidator.ts";
 import {
 	candidateReviewMarkdown,
 	extractionDiagnosticMarkdown,
@@ -32,6 +31,11 @@ import {
 	type MemoryScope,
 	type MemorySource,
 } from "./memory-store.ts";
+import type { MemoryManagementOperation } from "./management/memory-change-set.ts";
+import {
+	type MemoryMutationCommitResult,
+	MemoryMutationCoordinator,
+} from "./management/mutation-coordinator.ts";
 import { buildFtsQuery, MEMORY_TOKEN_BUDGET_OPTIONS, type MemoryTokenBudget } from "./retrieval.ts";
 import type { MemoryListItem, ScopedMemoryStore } from "./scoped-memory-store.ts";
 
@@ -86,10 +90,41 @@ type ManagerAction =
 
 interface MemoryManagerOptions {
 	store: ScopedMemoryStore;
+	coordinator: MemoryMutationCoordinator;
 	ctx: ExtensionCommandContext;
 	source: MemorySource;
 	initialPage?: ManagerPage;
 	workflowIdentity?: { sessionId: string; branchId: string };
+}
+
+export async function reviewAndCommitMemoryOperations(input: {
+	readonly coordinator: MemoryMutationCoordinator;
+	readonly ctx: ExtensionCommandContext;
+	readonly operations: readonly MemoryManagementOperation[];
+}): Promise<MemoryMutationCommitResult | undefined> {
+	const draft = input.coordinator.createDraft(input.operations, "manual-ui");
+	input.coordinator.requestConfirmation(draft.id, "manual-ui");
+	const preview = draft.operations.map((operation) => JSON.stringify(operation.afterPreview, null, 2)).join("\n\n");
+	if (!input.ctx.hasUI) {
+		input.coordinator.reject(draft.id, "manual-ui", "Interactive confirmation was unavailable");
+		throw new Error(`Memory mutation requires interactive confirmation. ChangeSet ${draft.id} was rejected.\n${preview}`);
+	}
+	let confirmed: boolean;
+	if (draft.riskLevel === "strong") {
+		const phrase = `CONFIRM ${draft.id}`;
+		const typed = await input.ctx.ui.input(`强确认 · ${draft.summary}\n${preview}`, phrase);
+		confirmed = typed?.trim() === phrase;
+	} else {
+		confirmed = await input.ctx.ui.confirm(draft.summary, preview);
+	}
+	if (!confirmed) {
+		input.coordinator.reject(draft.id, "user", "User rejected the ChangeSet preview");
+		return undefined;
+	}
+	const result = await input.coordinator.commit(draft.id, { level: draft.riskLevel, actor: "user" });
+	if (result.status === "stale") input.ctx.ui.notify("Memory 已变化；旧预览已失效，请重新操作并确认。", "warning");
+	else if (result.status === "failed") input.ctx.ui.notify("Memory 变更失败；未提交的同库变更已回滚。", "warning");
+	return result;
 }
 
 const FILTERS = MEMORY_FILTERS;
@@ -224,7 +259,7 @@ function filterMarkdown(selectedIndex: number, current: MemoryFilter): string {
 
 async function promptForNewMemory(
 	ctx: ExtensionCommandContext,
-	store: ScopedMemoryStore,
+	coordinator: MemoryMutationCoordinator,
 	source: MemorySource,
 ): Promise<MemoryRecord | undefined> {
 	const content = await ctx.ui.editor("添加记忆 · 希望 Agent 以后记住什么？");
@@ -238,8 +273,17 @@ async function promptForNewMemory(
 	]);
 	if (!choice || choice === "取消") return undefined;
 	const scope: MemoryScope = choice.startsWith("全局") ? "global" : "project";
-	let memory = store.addMemory(scope, { type: "general", content, source });
-	if (choice.endsWith("固定")) memory = store.setPinned(scope, memory.id, true);
+	const result = await reviewAndCommitMemoryOperations({
+		coordinator,
+		ctx,
+		operations: [{
+			kind: "create-memory", scope, type: "general", content, source,
+			pinned: choice.endsWith("固定"),
+		}],
+	});
+	if (result?.status !== "committed") return undefined;
+	const memory = result.results?.[0] as MemoryRecord | undefined;
+	if (!memory) return undefined;
 	ctx.ui.notify(`已保存到${scopeLabel(scope)}`, "info");
 	return memory;
 }
@@ -264,39 +308,52 @@ async function runAction(
 	>,
 	options: MemoryManagerOptions,
 ): Promise<MemoryRecord | undefined> {
-	const { ctx, store } = options;
+	const { coordinator, ctx } = options;
 	const { memory } = action;
 	switch (action.type) {
 		case "edit": {
 			const content = await ctx.ui.editor("编辑记忆", memory.content);
 			if (content === undefined) return memory;
-			return store.editMemory(memory.scope, memory.id, content);
+			const result = await reviewAndCommitMemoryOperations({
+				coordinator, ctx, operations: [{ kind: "edit-memory", scope: memory.scope, memoryId: memory.id, content }],
+			});
+			return result?.status === "committed" ? result.results?.[0] as MemoryRecord : memory;
 		}
-		case "pin":
-			return store.setPinned(memory.scope, memory.id, !memory.pinned);
-		case "status":
-			return store.setStatus(memory.scope, memory.id, memory.status === "disabled" ? "active" : "disabled");
+		case "pin": {
+			const result = await reviewAndCommitMemoryOperations({
+				coordinator, ctx, operations: [{ kind: "set-pinned", scope: memory.scope, memoryId: memory.id, pinned: !memory.pinned }],
+			});
+			return result?.status === "committed" ? result.results?.[0] as MemoryRecord : memory;
+		}
+		case "status": {
+			const result = await reviewAndCommitMemoryOperations({
+				coordinator, ctx, operations: [{
+					kind: "set-status", scope: memory.scope, memoryId: memory.id,
+					status: memory.status === "disabled" ? "active" : "disabled",
+				}],
+			});
+			return result?.status === "committed" ? result.results?.[0] as MemoryRecord : memory;
+		}
 		case "replaceWithExisting": {
-			const confirmed = await ctx.ui.confirm(
-				"用所选记忆替代？",
-				`“${summary(memory.content, 80)}”将停止生效，改为使用“${summary(action.replacement.content, 80)}”。所选记忆的内容和历史不会改变。`,
-			);
-			return confirmed
-				? store.replaceMemoryWithExisting(memory.scope, memory.id, action.replacement.scope, action.replacement.id)
-				: memory;
+			const result = await reviewAndCommitMemoryOperations({
+				coordinator, ctx, operations: [{
+					kind: "replace-memory", scope: memory.scope, memoryId: memory.id,
+					replacementScope: action.replacement.scope, replacementMemoryId: action.replacement.id,
+				}],
+			});
+			return result?.status === "committed" ? result.results?.[0] as MemoryRecord : memory;
 		}
 		case "move": {
-			const destination = memory.scope === "project" ? "全局" : "当前项目";
-			const confirmed = await ctx.ui.confirm(`移动到${destination}？`, "作用范围会立即改变，原位置的记录将被移除。");
-			return confirmed ? store.moveMemory(memory.scope, memory.id) : memory;
+			const result = await reviewAndCommitMemoryOperations({
+				coordinator, ctx, operations: [{ kind: "move-memory", scope: memory.scope, memoryId: memory.id }],
+			});
+			return result?.status === "committed" ? result.results?.[0] as MemoryRecord : memory;
 		}
 		case "delete": {
-			const confirmed = await ctx.ui.confirm(
-				"删除记忆？",
-				`“${summary(memory.content, 80)}”\n\n删除后无法恢复。通常更建议暂时禁用。`,
-			);
-			if (!confirmed) return memory;
-			store.deleteMemory(memory.scope, memory.id);
+			const result = await reviewAndCommitMemoryOperations({
+				coordinator, ctx, operations: [{ kind: "delete-memory", scope: memory.scope, memoryId: memory.id }],
+			});
+			if (result?.status !== "committed") return memory;
 			ctx.ui.notify("记忆已删除", "info");
 			return undefined;
 		}
@@ -714,7 +771,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 				continue;
 			}
 			if (action.type === "add") {
-				const memory = await promptForNewMemory(ctx, store, options.source);
+				const memory = await promptForNewMemory(ctx, options.coordinator, options.source);
 				if (memory) {
 					state.selectedKey = memoryRowKey(memory);
 					state.page = "detail";
@@ -724,34 +781,25 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 			if (action.type === "editCandidate") {
 				const content = await ctx.ui.editor("编辑候选记忆", action.candidate.content);
 				if (content?.trim()) {
-					const candidate = store.updateMemoryCandidate(action.candidate.id, {
-						content,
-						normalizedFingerprint: candidateFingerprint(
-							action.candidate.proposedScope,
-							action.candidate.proposedType,
-							content,
-						),
-					});
+					const operation = action.acceptAfterEdit
+						? { kind: "accept-candidate" as const, candidateId: action.candidate.id, patch: { content } }
+						: { kind: "edit-candidate" as const, candidateId: action.candidate.id, patch: { content } };
+					const result = await reviewAndCommitMemoryOperations({ coordinator: options.coordinator, ctx, operations: [operation] });
 					if (action.acceptAfterEdit) {
-						store.acceptMemoryCandidate(candidate.id);
-						state.reviewSaved += 1;
-						state.reviewIndex += 1;
-						if (state.reviewIndex >= state.reviewQueue.length) finishReviewQueue();
+						if (result?.status === "committed") {
+							state.reviewSaved += 1;
+							state.reviewIndex += 1;
+							if (state.reviewIndex >= state.reviewQueue.length) finishReviewQueue();
+						}
 					}
 				}
 				continue;
 			}
 			if (action.type === "changeCandidateScope") {
 				const scope: MemoryScope = action.candidate.proposedScope === "project" ? "global" : "project";
-				store.updateMemoryCandidate(action.candidate.id, {
-					proposedScope: scope,
-					proposedAction: "create",
-					targetMemoryId: undefined,
-					normalizedFingerprint: candidateFingerprint(
-						scope,
-						action.candidate.proposedType,
-						action.candidate.content,
-					),
+				await reviewAndCommitMemoryOperations({
+					coordinator: options.coordinator, ctx,
+					operations: [{ kind: "edit-candidate", candidateId: action.candidate.id, patch: { proposedScope: scope } }],
 				});
 				continue;
 			}
@@ -759,21 +807,19 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 				const selected = await ctx.ui.select("修改候选类型", [...MEMORY_TYPES]);
 				const selectedType = MEMORY_TYPES.find((type) => type === selected);
 				if (selectedType && selectedType !== action.candidate.proposedType) {
-					store.updateMemoryCandidate(action.candidate.id, {
-						proposedType: selectedType,
-						normalizedFingerprint: candidateFingerprint(
-							action.candidate.proposedScope,
-							selectedType,
-							action.candidate.content,
-						),
+					await reviewAndCommitMemoryOperations({
+						coordinator: options.coordinator, ctx,
+						operations: [{ kind: "edit-candidate", candidateId: action.candidate.id, patch: { proposedType: selectedType } }],
 					});
 				}
 				continue;
 			}
 			if (action.type === "ignoreCandidate") {
-				const confirmed = await ctx.ui.confirm("删除这条候选？", "候选正文会永久删除，只保留不含内容的审核记录。");
-				if (confirmed) {
-					store.rejectMemoryCandidate(action.candidate.id, "user_rejected");
+				const result = await reviewAndCommitMemoryOperations({
+					coordinator: options.coordinator, ctx,
+					operations: [{ kind: "ignore-candidate", candidateId: action.candidate.id, reason: "user_rejected" }],
+				});
+				if (result?.status === "committed") {
 					state.page = "list";
 					state.selectedKey = selectedKeyAfterRemoval(rows, candidateRowKey(action.candidate));
 				}
@@ -782,15 +828,15 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 			if (action.type === "acceptCandidate") {
 				let candidate = store.getMemoryCandidate(action.candidate.id);
 				if (!candidate) throw new Error("这条记忆建议已经不存在");
-				if (candidate.proposedScope !== action.scope) {
-					candidate = store.updateMemoryCandidate(candidate.id, {
-						proposedScope: action.scope,
-						proposedAction: "create",
-						targetMemoryId: undefined,
-						normalizedFingerprint: candidateFingerprint(action.scope, candidate.proposedType, candidate.content),
-					});
-				}
-				const memory = store.acceptMemoryCandidate(candidate.id);
+				const result = await reviewAndCommitMemoryOperations({
+					coordinator: options.coordinator, ctx,
+					operations: [{
+						kind: "accept-candidate", candidateId: candidate.id,
+						patch: candidate.proposedScope === action.scope ? undefined : { proposedScope: action.scope },
+					}],
+				});
+				if (result?.status !== "committed") continue;
+				const memory = result.results?.[0] as MemoryRecord;
 				if (action.fromQueue) {
 					state.reviewSaved += 1;
 					state.reviewIndex += 1;

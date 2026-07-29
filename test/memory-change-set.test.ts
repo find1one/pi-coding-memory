@@ -32,6 +32,12 @@ const validOperations: readonly MemoryManagementOperation[] = [
 	{ kind: "delete-memory", scope: "project", memoryId: "memory-1" },
 	{ kind: "deactivate-capsule", capsuleId: "capsule-1" },
 	{ kind: "regenerate-capsule", capsuleId: "capsule-1" },
+	{ kind: "set-keywords", scope: "project", memoryId: "memory-1", keywords: ["managed"] },
+	{ kind: "edit-candidate", candidateId: "candidate-1", patch: { content: "Edited" } },
+	{
+		kind: "replace-memory", scope: "project", memoryId: "memory-1",
+		replacementScope: "project", replacementMemoryId: "memory-2",
+	},
 ];
 
 const memory: MemoryRecord = {
@@ -81,6 +87,8 @@ test("parses the closed union of Memory management operations", () => {
 	assert.throws(() => parseMemoryManagementOperation({ kind: "create-memory", scope: "project", type: "secret", content: "x", source }), /memory type/iu);
 	assert.throws(() => parseMemoryManagementOperation({ kind: "set-status", scope: "project", memoryId: "memory-1", status: "superseded" }), /status/iu);
 	assert.throws(() => parseMemoryManagementOperation({ kind: "create-memory", scope: "project", type: "workflow", content: " ", source }), /content/iu);
+	assert.throws(() => parseMemoryManagementOperation({ kind: "create-memory", scope: "project", type: "workflow", content: "x", pinned: "yes", source }), /pinned/iu);
+	assert.throws(() => parseMemoryManagementOperation({ kind: "edit-candidate", candidateId: "candidate-1", patch: {} }), /at least one field/iu);
 });
 
 test("artifact snapshots use stable canonical hashes and concurrency-relevant versions", () => {

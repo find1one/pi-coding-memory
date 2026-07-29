@@ -16,6 +16,7 @@ interface CreateMemoryOperation {
 	readonly content: string;
 	readonly branch?: string;
 	readonly keywords?: readonly string[];
+	readonly pinned?: boolean;
 	readonly source: MemorySource;
 }
 
@@ -39,16 +40,29 @@ export type MemoryManagementOperation =
 	| (ScopedMemoryTarget & { readonly kind: "edit-memory"; readonly content: string })
 	| (ScopedMemoryTarget & { readonly kind: "set-pinned"; readonly pinned: boolean })
 	| (ScopedMemoryTarget & { readonly kind: "set-status"; readonly status: "active" | "disabled" })
+	| (ScopedMemoryTarget & { readonly kind: "set-keywords"; readonly keywords: readonly string[] })
 	| (ScopedMemoryTarget & { readonly kind: "move-memory" })
-	| { readonly kind: "accept-candidate"; readonly candidateId: string }
+	| { readonly kind: "accept-candidate"; readonly candidateId: string; readonly patch?: CandidatePatch }
+	| { readonly kind: "edit-candidate"; readonly candidateId: string; readonly patch: CandidatePatch }
 	| { readonly kind: "ignore-candidate"; readonly candidateId: string; readonly reason?: string }
 	| (ScopedMemoryTarget & {
 		readonly kind: "supersede-memory";
 		readonly replacement: Omit<CreateMemoryOperation, "kind" | "scope">;
 	})
 	| (ScopedMemoryTarget & { readonly kind: "delete-memory" })
+	| (ScopedMemoryTarget & {
+		readonly kind: "replace-memory";
+		readonly replacementScope: MemoryScope;
+		readonly replacementMemoryId: string;
+	})
 	| { readonly kind: "deactivate-capsule"; readonly capsuleId: string }
 	| { readonly kind: "regenerate-capsule"; readonly capsuleId: string };
+
+export interface CandidatePatch {
+	readonly content?: string;
+	readonly proposedScope?: MemoryScope;
+	readonly proposedType?: MemoryType;
+}
 
 export interface ArtifactSnapshot {
 	readonly artifactKind: "memory" | "candidate" | "capsule";
@@ -67,16 +81,19 @@ export interface MemoryOperationPreview {
 }
 
 const OPERATION_KEYS: Readonly<Record<MemoryManagementOperation["kind"], readonly string[]>> = {
-	"create-memory": ["kind", "scope", "type", "content", "branch", "keywords", "source"],
+	"create-memory": ["kind", "scope", "type", "content", "branch", "keywords", "pinned", "source"],
 	"propose-candidate": ["kind", "scope", "type", "content", "rationale", "source"],
 	"edit-memory": ["kind", "scope", "memoryId", "content"],
 	"set-pinned": ["kind", "scope", "memoryId", "pinned"],
 	"set-status": ["kind", "scope", "memoryId", "status"],
+	"set-keywords": ["kind", "scope", "memoryId", "keywords"],
 	"move-memory": ["kind", "scope", "memoryId"],
-	"accept-candidate": ["kind", "candidateId"],
+	"accept-candidate": ["kind", "candidateId", "patch"],
+	"edit-candidate": ["kind", "candidateId", "patch"],
 	"ignore-candidate": ["kind", "candidateId", "reason"],
 	"supersede-memory": ["kind", "scope", "memoryId", "replacement"],
 	"delete-memory": ["kind", "scope", "memoryId"],
+	"replace-memory": ["kind", "scope", "memoryId", "replacementScope", "replacementMemoryId"],
 	"deactivate-capsule": ["kind", "capsuleId"],
 	"regenerate-capsule": ["kind", "capsuleId"],
 };
@@ -139,6 +156,19 @@ function replacement(value: unknown): Omit<CreateMemoryOperation, "kind" | "scop
 	}));
 }
 
+function candidatePatch(value: unknown, required: boolean): CandidatePatch | undefined {
+	if (value === undefined && !required) return undefined;
+	const object = plainObject(value, "Candidate patch");
+	onlyKeys(object, ["content", "proposedScope", "proposedType"], "Candidate patch");
+	const result = compact({
+		content: optionalString(object.content, "Candidate content"),
+		proposedScope: object.proposedScope === undefined ? undefined : scope(object.proposedScope),
+		proposedType: object.proposedType === undefined ? undefined : memoryType(object.proposedType),
+	});
+	if (Object.keys(result).length === 0) throw new TypeError("Candidate patch must change at least one field");
+	return freeze(result);
+}
+
 function freeze<T>(value: T): T {
 	if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
 		for (const item of Object.values(value)) freeze(item);
@@ -160,10 +190,12 @@ export function parseMemoryManagementOperation(input: unknown): MemoryManagement
 	let result: MemoryManagementOperation;
 	switch (kind) {
 		case "create-memory":
+			if (value.pinned !== undefined && typeof value.pinned !== "boolean") throw new TypeError("Pinned must be boolean");
 			result = compact({
 				kind, scope: scope(value.scope), type: memoryType(value.type),
 				content: requiredString(value.content, "Memory content"),
-				branch: optionalString(value.branch, "Memory branch"), keywords: keywords(value.keywords), source: source(value.source),
+				branch: optionalString(value.branch, "Memory branch"), keywords: keywords(value.keywords),
+				pinned: value.pinned as boolean | undefined, source: source(value.source),
 			}) as CreateMemoryOperation;
 			break;
 		case "propose-candidate":
@@ -182,8 +214,15 @@ export function parseMemoryManagementOperation(input: unknown): MemoryManagement
 			if (value.status !== "active" && value.status !== "disabled") throw new TypeError("Invalid Memory status");
 			result = { kind, ...scopedTarget(), status: value.status };
 			break;
+		case "set-keywords": result = { kind, ...scopedTarget(), keywords: keywords(value.keywords) ?? [] }; break;
 		case "move-memory": result = { kind, ...scopedTarget() }; break;
-		case "accept-candidate": result = { kind, candidateId: requiredString(value.candidateId, "Candidate ID") }; break;
+		case "accept-candidate": result = compact({
+			kind, candidateId: requiredString(value.candidateId, "Candidate ID"), patch: candidatePatch(value.patch, false),
+		}) as Extract<MemoryManagementOperation, { kind: "accept-candidate" }>;
+			break;
+		case "edit-candidate": result = {
+			kind, candidateId: requiredString(value.candidateId, "Candidate ID"), patch: candidatePatch(value.patch, true)!,
+		}; break;
 		case "ignore-candidate": result = compact({
 			kind, candidateId: requiredString(value.candidateId, "Candidate ID"),
 			reason: optionalString(value.reason, "Ignore reason"),
@@ -191,6 +230,10 @@ export function parseMemoryManagementOperation(input: unknown): MemoryManagement
 		break;
 		case "supersede-memory": result = { kind, ...scopedTarget(), replacement: replacement(value.replacement) }; break;
 		case "delete-memory": result = { kind, ...scopedTarget() }; break;
+		case "replace-memory": result = {
+			kind, ...scopedTarget(), replacementScope: scope(value.replacementScope),
+			replacementMemoryId: requiredString(value.replacementMemoryId, "Replacement Memory ID"),
+		}; break;
 		case "deactivate-capsule": result = { kind, capsuleId: requiredString(value.capsuleId, "Capsule ID") }; break;
 		case "regenerate-capsule": result = { kind, capsuleId: requiredString(value.capsuleId, "Capsule ID") }; break;
 		default: throw new TypeError(`Unknown operation kind: ${String(kind)}`);
@@ -259,6 +302,18 @@ export function buildMemorySnapshot(memory: MemoryRecord): ArtifactSnapshot {
 	return snapshot("memory", memory.id, version(memory.updatedAt), value, memory.scope);
 }
 
+export function buildMemoryReplacementSnapshot(memory: MemoryRecord, replacementMemory: MemoryRecord): ArtifactSnapshot {
+	const source = buildMemorySnapshot(memory);
+	const replacement = buildMemorySnapshot(replacementMemory);
+	return snapshot(
+		"memory",
+		memory.id,
+		Math.max(source.version, replacement.version),
+		{ source: source.value, replacement: replacement.value },
+		memory.scope,
+	);
+}
+
 export function buildCandidateSnapshot(candidate: MemoryCandidate): ArtifactSnapshot {
 	const value = {
 		id: candidate.id,
@@ -308,8 +363,9 @@ export function classifyMemoryChangeRisk(
 	const operation = operations[0];
 	if (!operation) throw new TypeError("Risk classification requires at least one operation");
 	if ("scope" in operation && operation.scope === "global") return "strong";
+	if ("patch" in operation && operation.patch?.proposedScope === "global") return "strong";
 	if (snapshots.some((item) => item.scope === "global")) return "strong";
-	if (["move-memory", "supersede-memory", "delete-memory", "deactivate-capsule", "regenerate-capsule"].includes(operation.kind)) {
+	if (["move-memory", "supersede-memory", "delete-memory", "replace-memory", "deactivate-capsule", "regenerate-capsule"].includes(operation.kind)) {
 		return "strong";
 	}
 	return "normal";
@@ -337,11 +393,14 @@ function summaryFor(operation: MemoryManagementOperation): string {
 		case "edit-memory": return `Edit memory ${operation.memoryId}`;
 		case "set-pinned": return `${operation.pinned ? "Pin" : "Unpin"} memory ${operation.memoryId}`;
 		case "set-status": return `${operation.status === "active" ? "Reactivate" : "Deactivate"} memory ${operation.memoryId}`;
+		case "set-keywords": return `Update keywords for memory ${operation.memoryId}`;
 		case "move-memory": return `Move memory ${operation.memoryId}`;
 		case "accept-candidate": return `Accept Candidate ${operation.candidateId}`;
+		case "edit-candidate": return `Edit Candidate ${operation.candidateId}`;
 		case "ignore-candidate": return `Ignore Candidate ${operation.candidateId}`;
 		case "supersede-memory": return `Supersede memory ${operation.memoryId}`;
 		case "delete-memory": return `Delete memory ${operation.memoryId}`;
+		case "replace-memory": return `Replace memory ${operation.memoryId} with ${operation.replacementMemoryId}`;
 		case "deactivate-capsule": return `Deactivate Capsule ${operation.capsuleId}`;
 		case "regenerate-capsule": return `Regenerate Capsule ${operation.capsuleId}`;
 	}
@@ -354,7 +413,7 @@ export function buildOperationPreview(
 	let after: Record<string, unknown> | undefined;
 	switch (operation.kind) {
 		case "create-memory":
-			after = { scope: operation.scope, type: operation.type, content: operation.content, branch: operation.branch ?? null, keywords: operation.keywords ?? [] };
+			after = { scope: operation.scope, type: operation.type, content: operation.content, branch: operation.branch ?? null, keywords: operation.keywords ?? [], pinned: operation.pinned ?? false };
 			break;
 		case "propose-candidate":
 			after = { proposedScope: operation.scope, proposedType: operation.type, content: operation.content, rationale: operation.rationale, status: "pending" };
@@ -362,11 +421,14 @@ export function buildOperationPreview(
 		case "edit-memory": after = before ? { ...before.value, content: operation.content } : { content: operation.content }; break;
 		case "set-pinned": after = before ? { ...before.value, pinned: operation.pinned } : { pinned: operation.pinned }; break;
 		case "set-status": after = before ? { ...before.value, status: operation.status } : { status: operation.status }; break;
+		case "set-keywords": after = before ? { ...before.value, keywords: operation.keywords } : { keywords: operation.keywords }; break;
 		case "move-memory": after = before ? { ...before.value, scope: operation.scope === "project" ? "global" : "project" } : undefined; break;
-		case "accept-candidate": after = before ? { ...before.value, status: "accepted" } : { status: "accepted" }; break;
+		case "accept-candidate": after = before ? { ...before.value, ...operation.patch, status: "accepted" } : { ...operation.patch, status: "accepted" }; break;
+		case "edit-candidate": after = before ? { ...before.value, ...operation.patch } : { ...operation.patch }; break;
 		case "ignore-candidate": after = undefined; break;
 		case "supersede-memory": after = { type: operation.replacement.type, content: operation.replacement.content, status: "active", supersedesId: operation.memoryId }; break;
 		case "delete-memory": after = undefined; break;
+		case "replace-memory": after = { replacementScope: operation.replacementScope, replacementMemoryId: operation.replacementMemoryId, status: "superseded" }; break;
 		case "deactivate-capsule": after = before ? { ...before.value, status: "inactive" } : { status: "inactive" }; break;
 		case "regenerate-capsule": after = before ? { ...before.value, status: "regeneration-requested" } : { status: "regeneration-requested" }; break;
 	}

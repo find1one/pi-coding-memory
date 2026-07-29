@@ -352,3 +352,26 @@ test("Capsule operations require capability snapshots and stale revalidation", a
 	assert.equal(executions, 1);
 	assert.equal(status, "inactive");
 });
+
+test("replacement and Candidate UI operations revalidate every referenced artifact", async (t) => {
+	const { project, coordinator } = coordinatorFixture();
+	t.after(() => project.close());
+	const sourceMemory = project.addMemory({ type: "workflow", content: "Source", source: {} });
+	const replacement = project.addMemory({ type: "workflow", content: "Replacement", source: {} });
+	const replace = coordinator.createDraft([{
+		kind: "replace-memory", scope: "project", memoryId: sourceMemory.id,
+		replacementScope: "project", replacementMemoryId: replacement.id,
+	}], "manual-ui");
+	coordinator.requestConfirmation(replace.id, "manual-ui");
+	project.editMemory(replacement.id, "Replacement changed");
+	assert.equal((await coordinator.commit(replace.id, { level: "strong", actor: "user" })).status, "stale");
+	assert.equal(project.getMemory(sourceMemory.id)?.status, "active");
+
+	const candidate = addPendingCandidate(project, "edit-ui");
+	const edit = coordinator.createDraft([{
+		kind: "edit-candidate", candidateId: candidate.id, patch: { content: "Edited Candidate", proposedType: "general" },
+	}], "manual-ui");
+	assert.equal((await confirmAndCommit(coordinator, edit.id)).status, "committed");
+	assert.equal(project.getMemoryCandidate(candidate.id)?.content, "Edited Candidate");
+	assert.equal(project.getMemoryCandidate(candidate.id)?.proposedType, "general");
+});

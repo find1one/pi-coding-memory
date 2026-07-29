@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { redactLikelySecrets } from "../candidate-consolidator.ts";
+import { candidateFingerprint, redactLikelySecrets } from "../candidate-consolidator.ts";
 import type { MemoryStore } from "../memory-store.ts";
 import type { MemoryChangeCreator, MemoryChangeSet } from "../storage/management-store.ts";
 import type { ScopedMemoryStore } from "../scoped-memory-store.ts";
 import {
 	buildCandidateSnapshot,
 	buildMemorySnapshot,
+	buildMemoryReplacementSnapshot,
 	buildOperationPreview,
 	classifyMemoryChangeRisk,
 	normalizeOperationForCreator,
@@ -127,6 +128,13 @@ export class MemoryMutationCoordinator {
 
 	private snapshotFor(operation: MemoryManagementOperation): ArtifactSnapshot | undefined {
 		const { store } = this.dependencies;
+		if (operation.kind === "replace-memory") {
+			const memory = store.getMemory(operation.scope, operation.memoryId);
+			const replacement = store.getMemory(operation.replacementScope, operation.replacementMemoryId);
+			if (!memory) throw new Error(`Memory not found in ${operation.scope}: ${operation.memoryId}`);
+			if (!replacement) throw new Error(`Replacement Memory not found in ${operation.replacementScope}: ${operation.replacementMemoryId}`);
+			return buildMemoryReplacementSnapshot(memory, replacement);
+		}
 		if ("memoryId" in operation) {
 			const memory = store.getMemory(operation.scope, operation.memoryId);
 			if (!memory) throw new Error(`Memory not found in ${operation.scope}: ${operation.memoryId}`);
@@ -251,13 +259,41 @@ export class MemoryMutationCoordinator {
 					source: operation.source,
 				});
 				if (operation.keywords?.length) memory = store.setKeywords(operation.scope, memory.id, [...operation.keywords]);
+				if (operation.pinned) memory = store.setPinned(operation.scope, memory.id, true);
 				return memory;
 			}
 			case "edit-memory": return store.editMemory(operation.scope, operation.memoryId, operation.content);
 			case "set-pinned": return store.setPinned(operation.scope, operation.memoryId, operation.pinned);
 			case "set-status": return store.setStatus(operation.scope, operation.memoryId, operation.status);
+			case "set-keywords": return store.setKeywords(operation.scope, operation.memoryId, [...operation.keywords]);
 			case "accept-candidate": {
+				if (operation.patch) {
+					const candidate = store.getMemoryCandidate(operation.candidateId);
+					if (!candidate) throw new Error(`Pending Candidate not found: ${operation.candidateId}`);
+					const content = operation.patch.content ?? candidate.content;
+					const proposedScope = operation.patch.proposedScope ?? candidate.proposedScope;
+					const proposedType = operation.patch.proposedType ?? candidate.proposedType;
+					store.updateMemoryCandidate(candidate.id, {
+						...operation.patch,
+						proposedAction: "create",
+						targetMemoryId: undefined,
+						normalizedFingerprint: candidateFingerprint(proposedScope, proposedType, content),
+					});
+				}
 				return store.acceptMemoryCandidate(operation.candidateId);
+			}
+			case "edit-candidate": {
+				const candidate = store.getMemoryCandidate(operation.candidateId);
+				if (!candidate) throw new Error(`Pending Candidate not found: ${operation.candidateId}`);
+				const content = operation.patch.content ?? candidate.content;
+				const proposedScope = operation.patch.proposedScope ?? candidate.proposedScope;
+				const proposedType = operation.patch.proposedType ?? candidate.proposedType;
+				return store.updateMemoryCandidate(candidate.id, {
+					...operation.patch,
+					proposedAction: operation.patch.proposedScope ? "create" : candidate.proposedAction,
+					targetMemoryId: operation.patch.proposedScope ? undefined : candidate.targetMemoryId,
+					normalizedFingerprint: candidateFingerprint(proposedScope, proposedType, content),
+				});
 			}
 			case "ignore-candidate":
 				store.rejectMemoryCandidate(operation.candidateId, operation.reason ?? "user_ignored");
@@ -267,6 +303,13 @@ export class MemoryMutationCoordinator {
 			case "delete-memory":
 				store.deleteMemory(operation.scope, operation.memoryId);
 				return { memoryId: operation.memoryId, deleted: true };
+			case "replace-memory":
+				return store.replaceMemoryWithExisting(
+					operation.scope,
+					operation.memoryId,
+					operation.replacementScope,
+					operation.replacementMemoryId,
+				);
 			case "propose-candidate":
 				return store.createManagedMemoryCandidate({
 					operationId,
@@ -323,7 +366,9 @@ export class MemoryMutationCoordinator {
 					operations[0].kind === "move-memory" ||
 					operations[0].kind === "deactivate-capsule" ||
 					operations[0].kind === "regenerate-capsule" ||
-					(operations[0].kind === "accept-candidate" && changeSet.operations[0].beforeSnapshot?.proposedScope === "global")
+					(operations[0].kind === "replace-memory" && operations[0].scope !== operations[0].replacementScope) ||
+					(operations[0].kind === "accept-candidate" &&
+						(operations[0].patch?.proposedScope === "global" || changeSet.operations[0].beforeSnapshot?.proposedScope === "global"))
 				);
 				if (external) {
 					const results = operations.map((operation, index) =>
