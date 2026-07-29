@@ -3,7 +3,10 @@ import test from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
 	collectCompletedUserTurns,
+	analyzeToolChains,
 	indexSessionBranch,
+	resolveCapsuleEntryRange,
+	resolveCapsuleTurnRange,
 	resolveExtractionRange,
 	SessionRangeError,
 } from "../extensions/coding-memory/domain/session-turns.ts";
@@ -197,4 +200,71 @@ test("invalid range requests fail with typed errors", () => {
 test("range requests fail when a branch has no user turns", () => {
 	const index = indexOf([customEntry("e0", null)]);
 	expectRangeError(() => resolveExtractionRange(index, { type: "current-turn" }), "no-user-turns");
+});
+
+test("Capsule Entry and turn resolvers preserve exact versus complete logical boundaries", () => {
+	const index = threeTurnIndex();
+	const entry = resolveCapsuleEntryRange(index, "e6");
+	assert.deepEqual({
+		startEntryId: entry.startEntryId,
+		endEntryId: entry.endEntryId,
+		startSequence: entry.startSequence,
+		endSequence: entry.endSequence,
+		entryIds: entry.entries.map((item) => item.entryId),
+	}, {
+		startEntryId: "e6", endEntryId: "e6", startSequence: 6, endSequence: 6, entryIds: ["e6"],
+	});
+	const turns = resolveCapsuleTurnRange(index, "e5", "e8");
+	assert.deepEqual({
+		startEntryId: turns.startEntryId,
+		endEntryId: turns.endEntryId,
+		startSequence: turns.startSequence,
+		endSequence: turns.endSequence,
+		turnIds: turns.turns.map((turn) => turn.userEntryId),
+	}, {
+		startEntryId: "e4", endEntryId: "e9", startSequence: 4, endSequence: 9, turnIds: ["e4", "e8"],
+	});
+	expectRangeError(() => resolveCapsuleEntryRange(index, "missing"), "entry-not-found");
+	expectRangeError(() => resolveCapsuleTurnRange(index, "e8", "e2"), "range-reversed");
+});
+
+test("tool-chain analysis reports unresolved, orphaned, and duplicate results by call ID", () => {
+	const assistantWithCall = (id: string, parentId: string, callId: string): SessionEntry => ({
+		type: "message", id, parentId, timestamp: "2026-07-29T00:00:00.000Z",
+		message: {
+			role: "assistant",
+			content: [{ type: "toolCall", id: callId, name: "read", arguments: {} }],
+			api: "anthropic-messages", provider: "test", model: "test", stopReason: "toolUse",
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			timestamp: 1,
+		},
+	} as SessionEntry);
+	const resultFor = (id: string, parentId: string, callId: string): SessionEntry => ({
+		type: "message", id, parentId, timestamp: "2026-07-29T00:00:00.000Z",
+		message: { role: "toolResult", toolCallId: callId, toolName: "read", content: [], isError: false, timestamp: 1 },
+	} as SessionEntry);
+	const entries = [
+		messageEntry("e1", null, "user", "request"),
+		assistantWithCall("e2", "e1", "complete-call"),
+		customEntry("e3", "e2"),
+		resultFor("e4", "e3", "complete-call"),
+		resultFor("e5", "e4", "orphan-call"),
+		resultFor("e6", "e5", "complete-call"),
+		assistantWithCall("e7", "e6", "pending-call"),
+	];
+
+	const analysis = analyzeToolChains(indexOf(entries));
+
+	assert.deepEqual(analysis.unresolvedCalls, [{
+		toolCallId: "pending-call", callEntryId: "e7", callSequence: 6, turnStartEntryId: "e1",
+	}]);
+	assert.deepEqual(analysis.orphanResults, [{
+		toolCallId: "orphan-call", resultEntryId: "e5", resultSequence: 4, turnStartEntryId: "e1",
+	}]);
+	assert.deepEqual(analysis.duplicateResults, [{
+		toolCallId: "complete-call", resultEntryId: "e6", resultSequence: 5, turnStartEntryId: "e1",
+	}]);
+	assert.deepEqual([...analysis.unsafeEntryIds], ["e5", "e6", "e7"]);
+	assert.equal(Object.isFrozen(analysis), true);
+	assert.equal(Object.isFrozen(analysis.unresolvedCalls), true);
 });

@@ -64,6 +64,37 @@ export interface ResolvedExtractionRange {
 	readonly entries: readonly OrderedSessionEntry[];
 }
 
+export interface ResolvedSessionEntryRange {
+	readonly sessionId: string;
+	readonly branchId: string;
+	readonly startEntryId: string;
+	readonly endEntryId: string;
+	readonly startSequence: number;
+	readonly endSequence: number;
+	readonly entries: readonly OrderedSessionEntry[];
+}
+
+export interface UnresolvedToolCall {
+	readonly toolCallId: string;
+	readonly callEntryId: string;
+	readonly callSequence: number;
+	readonly turnStartEntryId: string | null;
+}
+
+export interface UnsafeToolResult {
+	readonly toolCallId: string;
+	readonly resultEntryId: string;
+	readonly resultSequence: number;
+	readonly turnStartEntryId: string | null;
+}
+
+export interface ToolChainAnalysis {
+	readonly unresolvedCalls: readonly UnresolvedToolCall[];
+	readonly orphanResults: readonly UnsafeToolResult[];
+	readonly duplicateResults: readonly UnsafeToolResult[];
+	readonly unsafeEntryIds: readonly string[];
+}
+
 function rangeError(code: SessionRangeErrorCode, message: string): never {
 	throw new SessionRangeError(code, message);
 }
@@ -180,4 +211,95 @@ export function resolveExtractionRange(
 		(turn) => turn.endSequence >= start.sequence && turn.startSequence <= end.sequence,
 	);
 	return resolvedRange(index, overlapping);
+}
+
+export function resolveCapsuleEntryRange(
+	index: SessionBranchIndex,
+	entryId: string,
+): ResolvedSessionEntryRange {
+	const entry = index.byId.get(entryId);
+	if (!entry) rangeError("entry-not-found", `Session Entry not found: ${entryId}`);
+	return Object.freeze({
+		sessionId: index.sessionId,
+		branchId: index.branchId,
+		startEntryId: entry.entryId,
+		endEntryId: entry.entryId,
+		startSequence: entry.sequence,
+		endSequence: entry.sequence,
+		entries: Object.freeze([entry]),
+	});
+}
+
+export function resolveCapsuleTurnRange(
+	index: SessionBranchIndex,
+	startEntryId: string,
+	endEntryId: string,
+): ResolvedExtractionRange {
+	return resolveExtractionRange(index, { type: "selected-range", startEntryId, endEntryId });
+}
+
+function turnStartBySequence(index: SessionBranchIndex): readonly (string | null)[] {
+	const starts: Array<string | null> = index.entries.map(() => null);
+	for (const turn of collectCompletedUserTurns(index)) {
+		for (let sequence = turn.startSequence; sequence <= turn.endSequence; sequence += 1) {
+			starts[sequence] = turn.startEntryId;
+		}
+	}
+	return starts;
+}
+
+function toolCalls(entry: OrderedSessionEntry): readonly { id: string }[] {
+	if (entry.entry.type !== "message" || entry.entry.message.role !== "assistant") return [];
+	const content = entry.entry.message.content;
+	if (!Array.isArray(content)) return [];
+	return content.filter(
+		(item): item is { type: "toolCall"; id: string } =>
+			typeof item === "object" && item !== null && item.type === "toolCall" && typeof item.id === "string",
+	);
+}
+
+export function analyzeToolChains(index: SessionBranchIndex): ToolChainAnalysis {
+	const turnStarts = turnStartBySequence(index);
+	const pending = new Map<string, UnresolvedToolCall>();
+	const completed = new Set<string>();
+	const orphanResults: UnsafeToolResult[] = [];
+	const duplicateResults: UnsafeToolResult[] = [];
+
+	for (const ordered of index.entries) {
+		for (const call of toolCalls(ordered)) {
+			pending.set(call.id, Object.freeze({
+				toolCallId: call.id,
+				callEntryId: ordered.entryId,
+				callSequence: ordered.sequence,
+				turnStartEntryId: turnStarts[ordered.sequence],
+			}));
+		}
+		if (ordered.entry.type !== "message" || ordered.entry.message.role !== "toolResult") continue;
+		const toolCallId = ordered.entry.message.toolCallId;
+		const result = Object.freeze({
+			toolCallId,
+			resultEntryId: ordered.entryId,
+			resultSequence: ordered.sequence,
+			turnStartEntryId: turnStarts[ordered.sequence],
+		});
+		if (pending.delete(toolCallId)) completed.add(toolCallId);
+		else if (completed.has(toolCallId)) duplicateResults.push(result);
+		else orphanResults.push(result);
+	}
+
+	const unresolvedCalls = [...pending.values()].sort((left, right) => left.callSequence - right.callSequence);
+	const unsafeSequences = new Map<string, number>();
+	for (const item of unresolvedCalls) unsafeSequences.set(item.callEntryId, item.callSequence);
+	for (const item of orphanResults) unsafeSequences.set(item.resultEntryId, item.resultSequence);
+	for (const item of duplicateResults) unsafeSequences.set(item.resultEntryId, item.resultSequence);
+	const unsafeEntryIds = [...unsafeSequences]
+		.sort((left, right) => left[1] - right[1])
+		.map(([entryId]) => entryId);
+
+	return Object.freeze({
+		unresolvedCalls: Object.freeze(unresolvedCalls),
+		orphanResults: Object.freeze(orphanResults),
+		duplicateResults: Object.freeze(duplicateResults),
+		unsafeEntryIds: Object.freeze(unsafeEntryIds),
+	});
 }
