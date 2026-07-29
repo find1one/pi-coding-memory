@@ -8,6 +8,7 @@ import type {
 } from "./memory-store.ts";
 import { MEMORY_TOKEN_BUDGET_OPTIONS, type MemoryTokenBudget } from "./retrieval.ts";
 import type { SessionCapsule } from "./storage/capsule-store.ts";
+import type { EmergencyAuthorizationRequest } from "./capsule/capsule-runner.ts";
 
 export function escapeMemoryMarkdown(value: string): string {
 	return value.replaceAll("\\", "\\\\").replace(/([`*_{}[\]()#+.!|>-])/g, "\\$1");
@@ -150,9 +151,10 @@ export function capsuleListMarkdown(capsules: readonly SessionCapsule[]): string
 	const lines = ["# Session Capsules", "", "Capsule 只改变发送给模型的临时上下文；原始 Session 始终保留。", ""];
 	if (capsules.length === 0) return [...lines, "当前 Session 还没有 Capsule。"].join("\n");
 	for (const capsule of capsules.slice(0, 100)) {
-		const warning = capsule.memoryCoverage === "pending" ? " ⚠ memory-pending" : capsule.status === "failed" ? " ⚠ failed" : "";
+		const emergency = capsule.reason === "emergency" ? " ⚠ EMERGENCY" : "";
+		const warning = capsule.memoryCoverage === "pending" ? " ⚠ memory-pending · review-required" : capsule.status === "failed" ? " ⚠ failed" : capsule.recoveredAt ? " · recovered" : "";
 		lines.push(
-			`- \`${escapeMemoryMarkdown(capsule.id)}\` · ${capsule.status} · ${capsule.sourceQuality}${warning}`,
+			`- \`${escapeMemoryMarkdown(capsule.id)}\` · ${capsule.status} · ${capsule.sourceQuality}${emergency}${warning}`,
 			`  - ${escapeMemoryMarkdown(capsule.startEntryId)} → ${escapeMemoryMarkdown(capsule.endEntryId)} · ${capsule.coverage.length} Entries`,
 		);
 	}
@@ -176,6 +178,8 @@ export function capsuleDetailMarkdown(capsule: SessionCapsule): string {
 		`- **范围：** ${escapeMemoryMarkdown(capsule.startEntryId)} → ${escapeMemoryMarkdown(capsule.endEntryId)} · ${capsule.coverage.length} Entries`,
 		`- **来源质量：** ${capsule.sourceQuality}`,
 		`- **Memory coverage：** ${capsule.memoryCoverage}`,
+		`- **需要复核：** ${capsule.requiresReview ? "是" : "否"}`,
+		...(capsule.recoveredAt ? [`- **补提取完成：** ${capsule.recoveredAt}`] : []),
 		`- **Token：** input ${capsule.inputEstimatedTokens} · output ${capsule.outputEstimatedTokens}`,
 		"",
 		"## Sources",
@@ -190,6 +194,23 @@ export function capsuleDetailMarkdown(capsule: SessionCapsule): string {
 		lines.push("", "## 可恢复操作", "", "停用并恢复原始上下文", "", capsuleRawRecoveryPreview(capsule));
 	}
 	return lines.join("\n");
+}
+
+export function emergencyAuthorizationMarkdown(request: EmergencyAuthorizationRequest): string {
+	const safe = request.safePrefix
+		? `${escapeMemoryMarkdown(request.safePrefix.startEntryId)} → ${escapeMemoryMarkdown(request.safePrefix.endEntryId)}`
+		: "无可安全压缩前缀";
+	const pending = request.pendingSuffix
+		? `${escapeMemoryMarkdown(request.pendingSuffix.startEntryId)} → ${escapeMemoryMarkdown(request.pendingSuffix.endEntryId)}`
+		: "未定位到 pending suffix";
+	return [
+		"Normal Capsule 与 Extraction retry/split 后，下一次调用仍预计达到硬溢出阈值。",
+		`- 已安全处理前缀：${safe}`,
+		`- Memory 尚未完成范围：${pending}`,
+		`- 预计 token：${request.pressure.projectedTokens} / hard ${request.pressure.hardThresholdTokens}（余量 ${request.pressure.hardHeadroomTokens}）`,
+		"- 风险：Emergency 摘要会降低当前上下文保真度，Memory coverage 保持 pending，之后仍从原始 Session 补提取。",
+		"- 授权范围：仅此请求、仅此 Session range；拒绝或完成后不会保留许可。",
+	].join("\n");
 }
 
 export function recoveryMarkdown(recovery: MemoryRecoveryOperation | undefined, actionIndex: number): string {

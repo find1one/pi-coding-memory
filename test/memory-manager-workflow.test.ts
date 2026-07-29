@@ -93,4 +93,13 @@ test("Capsule manager markdown exposes state, lineage, and reversible raw recove
 	assert.match(detail, /停用.*恢复原始上下文/u);
 	const preview = capsuleRawRecoveryPreview(capsule);
 	assert.match(preview, /3 条.*e1.*e3.*不会删除/su);
+	const emergency: SessionCapsule = {
+		...capsule, id: "emergency-1", reason: "emergency", sourceQuality: "raw",
+		memoryCoverage: "pending", requiresReview: true, recoveredAt: undefined,
+	};
+	assert.match(capsuleListMarkdown([emergency]), /EMERGENCY.*memory-pending.*review-required/su);
+	assert.match(capsuleDetailMarkdown(emergency), /emergency.*Memory coverage：.*pending.*需要复核：.*是/su);
+	const recovered = { ...emergency, memoryCoverage: "complete" as const, recoveredAt: "2026-07-29T01:00:00.000Z" };
+	assert.match(capsuleListMarkdown([recovered]), /EMERGENCY.*recovered/su);
+	assert.match(capsuleDetailMarkdown(recovered), /补提取完成/u);
 });

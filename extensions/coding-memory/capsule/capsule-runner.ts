@@ -8,8 +8,13 @@ import {
 	type CapsulePolicyDecision,
 } from "../domain/capsule-policy.ts";
 import type { ExtractionProgress } from "../domain/extraction-progress.ts";
-import type { ResolvedSessionEntryRange, SessionBranchIndex } from "../domain/session-turns.ts";
-import type { CapsuleTask } from "../domain/task-types.ts";
+import {
+	analyzeToolChains,
+	resolveCapsuleTurnRange,
+	type ResolvedSessionEntryRange,
+	type SessionBranchIndex,
+} from "../domain/session-turns.ts";
+import type { CapsuleTask, TaskRangeRef } from "../domain/task-types.ts";
 import type { MemoryMutationLock } from "../management/mutation-coordinator.ts";
 import {
 	type CapsuleSourceQuality,
@@ -55,10 +60,32 @@ export interface CapsuleRunResult {
 	readonly capsuleId?: string;
 	readonly reused?: boolean;
 	readonly pressure?: ContextPressureSnapshot;
+	readonly authorizationRequest?: EmergencyAuthorizationRequest;
 }
 
 export interface CapsuleContextPressureInput extends ContextPressureInput {
 	readonly estimateMessageTokens: (message: AgentMessage) => number;
+}
+
+export interface EmergencyRangeSummary {
+	readonly startEntryId: string;
+	readonly endEntryId: string;
+	readonly startSequence: number;
+	readonly endSequence: number;
+}
+
+export interface EmergencyAuthorizationRequest {
+	readonly id: string;
+	readonly taskId: string;
+	readonly range: TaskRangeRef;
+	readonly safePrefix?: EmergencyRangeSummary;
+	readonly pendingSuffix?: EmergencyRangeSummary;
+	readonly pressure: ContextPressureSnapshot;
+}
+
+interface EmergencyAuthorizationRecord {
+	readonly request: EmergencyAuthorizationRequest;
+	readonly stateFingerprint: string;
 }
 
 interface PreparedGeneration {
@@ -132,6 +159,8 @@ function snapshotValue(input: {
 
 export class CapsuleRunner {
 	private readonly dependencies: CapsuleRunnerDependencies;
+	private readonly emergencyAuthorizations = new Map<string, EmergencyAuthorizationRecord>();
+	private emergencyAuthorizationCounter = 0;
 
 	constructor(dependencies: CapsuleRunnerDependencies) {
 		this.dependencies = dependencies;
@@ -342,6 +371,74 @@ export class CapsuleRunner {
 		}
 	}
 
+	private emergencyStateFingerprint(
+		task: CapsuleTask,
+		branch: SessionBranchIndex,
+		progress: ExtractionProgress,
+		activeCapsules: readonly SessionCapsule[],
+	): string {
+		return hash({
+			task: [task.id, task.range],
+			branch: [branch.sessionId, branch.branchId, branch.entries.map((entry) => [entry.entryId, entry.sequence, entry.parentEntryId])],
+			cursor: [progress.processedThroughEntryId, progress.processedThroughSequence],
+			active: activeCapsules.map((capsule) => [
+				capsule.id, capsule.status, capsule.reason, capsule.memoryCoverage,
+				capsule.startSequence, capsule.endSequence, capsule.contentFingerprint,
+			]),
+		});
+	}
+
+	private rangeSummary(branch: SessionBranchIndex, startSequence: number, endSequence: number): EmergencyRangeSummary | undefined {
+		const start = branch.entries[startSequence];
+		const end = branch.entries[endSequence];
+		return start && end ? Object.freeze({
+			startEntryId: start.entryId,
+			endEntryId: end.entryId,
+			startSequence,
+			endSequence,
+		}) : undefined;
+	}
+
+	private issueEmergencyAuthorization(
+		task: CapsuleTask,
+		pressure: ContextPressureSnapshot,
+	): EmergencyAuthorizationRequest {
+		const branch = this.dependencies.getBranch(task.range.sessionId, task.range.branchId);
+		const progress = this.dependencies.getProgress(task.range.sessionId, task.range.branchId);
+		const active = this.dependencies.store.listActiveCapsules(branch.sessionId, branch.branchId);
+		const safeEnd = Math.min(task.range.endSequence, progress.processedThroughSequence);
+		const pendingStart = Math.max(task.range.startSequence, progress.processedThroughSequence + 1);
+		const stateFingerprint = this.emergencyStateFingerprint(task, branch, progress, active);
+		const id = `emergency-auth_${hash([task.id, stateFingerprint, pressure, ++this.emergencyAuthorizationCounter]).slice(0, 32)}`;
+		const request = deepFreeze({
+			id,
+			taskId: task.id,
+			range: Object.freeze({ ...task.range }),
+			...(safeEnd >= task.range.startSequence
+				? { safePrefix: this.rangeSummary(branch, task.range.startSequence, safeEnd) }
+				: {}),
+			...(pendingStart <= task.range.endSequence
+				? { pendingSuffix: this.rangeSummary(branch, pendingStart, task.range.endSequence) }
+				: {}),
+			pressure,
+		}) as EmergencyAuthorizationRequest;
+		this.emergencyAuthorizations.set(id, { request, stateFingerprint });
+		while (this.emergencyAuthorizations.size > 32) {
+			const oldest = this.emergencyAuthorizations.keys().next().value as string | undefined;
+			if (!oldest) break;
+			this.emergencyAuthorizations.delete(oldest);
+		}
+		return request;
+	}
+
+	private emergencyFailure(
+		task: CapsuleTask,
+		status: "failed" | "cancelled",
+		code: string,
+	): CapsuleRunResult {
+		return deepFreeze({ taskId: task.id, status, code, policyKind: "no-op" });
+	}
+
 	async runForContextPressure(
 		task: CapsuleTask,
 		signal: AbortSignal,
@@ -371,17 +468,121 @@ export class CapsuleRunner {
 			...pressureInput,
 			estimatedContextTokens: Math.max(0, pressureInput.estimatedContextTokens + afterComposedTokens - beforeComposedTokens),
 		});
+		if (normal.status === "cancelled") return deepFreeze({ ...normal, pressure: afterPressure });
 		const action = resolveContextPressureAction({ before: beforePressure, afterNormalCapsule: afterPressure });
 		if (action.kind === "emergency-authorization-required") {
+			const authorizationRequest = this.issueEmergencyAuthorization(task, action.pressure);
 			return deepFreeze({
 				taskId: task.id,
 				status: "authorization-required",
 				code: action.code,
 				policyKind: normal.policyKind,
 				pressure: action.pressure,
+				authorizationRequest,
 			});
 		}
 		return deepFreeze({ ...normal, pressure: afterPressure });
+	}
+
+	async runEmergency(
+		task: CapsuleTask,
+		authorizationId: string,
+		signal: AbortSignal,
+		commitControl?: Pick<SchedulerTaskControl, "enterCommitGate" | "leaveCommitGate">,
+	): Promise<CapsuleRunResult> {
+		const authorization = this.emergencyAuthorizations.get(authorizationId);
+		if (!authorization) return this.emergencyFailure(task, "failed", "invalid-emergency-authorization");
+		this.emergencyAuthorizations.delete(authorizationId);
+		if (authorization.request.taskId !== task.id || JSON.stringify(authorization.request.range) !== JSON.stringify(task.range)) {
+			return this.emergencyFailure(task, "failed", "stale-emergency-authorization");
+		}
+		let branch = this.dependencies.getBranch(task.range.sessionId, task.range.branchId);
+		let progress = this.dependencies.getProgress(task.range.sessionId, task.range.branchId);
+		let active = this.dependencies.store.listActiveCapsules(branch.sessionId, branch.branchId);
+		if (this.emergencyStateFingerprint(task, branch, progress, active) !== authorization.stateFingerprint) {
+			return this.emergencyFailure(task, "failed", "stale-emergency-authorization");
+		}
+		if (signal.aborted) return this.emergencyFailure(task, "cancelled", "cancelled");
+
+		let range: ResolvedSessionEntryRange;
+		try {
+			range = resolveCapsuleTurnRange(branch, task.range.startEntryId, task.range.endEntryId);
+			if (range.startSequence !== task.range.startSequence || range.endSequence !== task.range.endSequence) {
+				return this.emergencyFailure(task, "failed", "unsafe-emergency-range");
+			}
+			const unsafeIds = new Set(analyzeToolChains(branch).unsafeEntryIds);
+			const options = this.dependencies.policyOptions?.(task, branch) ?? {};
+			const blockedIds = new Set((options.blockedEntries ?? []).map((item) => item.entryId));
+			if (range.entries.some((entry) => unsafeIds.has(entry.entryId) || blockedIds.has(entry.entryId))) {
+				return this.emergencyFailure(task, "failed", "unsafe-emergency-range");
+			}
+		} catch {
+			return this.emergencyFailure(task, "failed", "unsafe-emergency-range");
+		}
+
+		const bundle = buildCapsuleBundle(range);
+		let extracted: CapsuleExtractionResult;
+		try {
+			extracted = await this.dependencies.extract(bundle, signal);
+			signal.throwIfAborted();
+		} catch (error) {
+			redactLikelySecrets(error instanceof Error ? error.message : "Emergency Capsule generation failed");
+			return this.emergencyFailure(task, signal.aborted ? "cancelled" : "failed", signal.aborted ? "cancelled" : "emergency-generation-failed");
+		}
+
+		const commit = (): CapsuleRunResult => {
+			branch = this.dependencies.getBranch(task.range.sessionId, task.range.branchId);
+			progress = this.dependencies.getProgress(task.range.sessionId, task.range.branchId);
+			active = this.dependencies.store.listActiveCapsules(branch.sessionId, branch.branchId);
+			if (this.emergencyStateFingerprint(task, branch, progress, active) !== authorization.stateFingerprint) {
+				return this.emergencyFailure(task, "failed", "stale-emergency-authorization");
+			}
+			signal.throwIfAborted();
+			commitControl?.enterCommitGate();
+			try {
+				const content = JSON.stringify(extracted.summary);
+				const contentFingerprint = hash([authorization.stateFingerprint, this.dependencies.pipelineVersion, "emergency", content]);
+				const id = `cap_${contentFingerprint.slice(0, 32)}`;
+				const created = this.dependencies.store.createCapsule({
+					id,
+					sessionId: branch.sessionId,
+					branchId: branch.branchId,
+					mode: range.startSequence === range.endSequence ? "entry" : "range",
+					reason: "emergency",
+					sourceQuality: "raw",
+					memoryCoverage: "pending",
+					startEntryId: range.startEntryId,
+					endEntryId: range.endEntryId,
+					startSequence: range.startSequence,
+					endSequence: range.endSequence,
+					content,
+					contentFingerprint,
+					pipelineVersion: this.dependencies.pipelineVersion,
+					modelProvider: extracted.modelProvider,
+					modelId: extracted.modelId,
+					inputEstimatedTokens: extracted.inputEstimatedTokens,
+					outputEstimatedTokens: extracted.outputEstimatedTokens,
+					requiresReview: true,
+					coverage: range.entries.map((entry) => ({ entryId: entry.entryId, sequence: entry.sequence })),
+					sources: this.sources(range, extracted, []),
+				});
+				const activated = this.dependencies.store.activateCapsule(created.id, "user", `Activated one-time authorized Emergency Capsule for task ${task.id}`);
+				return deepFreeze({ taskId: task.id, status: "completed", policyKind: "ready", capsuleId: activated.id });
+			} finally {
+				commitControl?.leaveCommitGate();
+			}
+		};
+		try {
+			return this.dependencies.mutationLock
+				? await this.dependencies.mutationLock.runExclusive(commit, signal)
+				: commit();
+		} catch {
+			return this.emergencyFailure(task, signal.aborted ? "cancelled" : "failed", signal.aborted ? "cancelled" : "emergency-commit-failed");
+		}
+	}
+
+	discardEmergencyAuthorization(authorizationId: string): boolean {
+		return this.emergencyAuthorizations.delete(authorizationId);
 	}
 
 	async runScheduledForContextPressure(

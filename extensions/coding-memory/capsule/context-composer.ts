@@ -77,8 +77,11 @@ function assertCoverage(branch: SessionBranchIndex, capsule: SessionCapsule): vo
 	if (capsule.sessionId !== branch.sessionId || capsule.branchId !== branch.branchId) {
 		fail("identity-mismatch", `Capsule ${capsule.id} does not belong to the current Session branch`);
 	}
-	if (capsule.status !== "active" || capsule.memoryCoverage !== "complete" || capsule.reason !== "normal") {
-		fail("invalid-capsule-state", `Capsule ${capsule.id} is not an active Memory-complete Normal Capsule`);
+	const validNormal = capsule.reason === "normal" && capsule.memoryCoverage === "complete" && !capsule.requiresReview;
+	const validEmergency = capsule.reason === "emergency" && capsule.requiresReview &&
+		(capsule.memoryCoverage === "pending" || capsule.memoryCoverage === "complete");
+	if (capsule.status !== "active" || (!validNormal && !validEmergency)) {
+		fail("invalid-capsule-state", `Capsule ${capsule.id} is not an active valid Normal or Emergency Capsule`);
 	}
 	if (capsule.coverage.length !== capsule.endSequence - capsule.startSequence + 1) {
 		fail("invalid-coverage", `Capsule ${capsule.id} coverage is not continuous`);
@@ -154,7 +157,13 @@ function replacement(capsule: SessionCapsule, anchor: AgentMessage): AgentMessag
 		return Object.freeze({
 			...anchor,
 			content: Object.freeze([{ type: "text" as const, text: content }]),
-			details: Object.freeze({ capsuleId: capsule.id, sourceQuality: capsule.sourceQuality }),
+			details: Object.freeze({
+				capsuleId: capsule.id,
+				sourceQuality: capsule.sourceQuality,
+				reason: capsule.reason,
+				memoryCoverage: capsule.memoryCoverage,
+				requiresReview: capsule.requiresReview,
+			}),
 		}) as ToolResultMessage;
 	}
 	return Object.freeze({
@@ -167,6 +176,9 @@ function replacement(capsule: SessionCapsule, anchor: AgentMessage): AgentMessag
 			startEntryId: capsule.startEntryId,
 			endEntryId: capsule.endEntryId,
 			sourceQuality: capsule.sourceQuality,
+			reason: capsule.reason,
+			memoryCoverage: capsule.memoryCoverage,
+			requiresReview: capsule.requiresReview,
 		}),
 		timestamp: "timestamp" in anchor && typeof anchor.timestamp === "number" ? anchor.timestamp : 0,
 	});

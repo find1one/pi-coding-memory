@@ -81,6 +81,20 @@ test("multiple non-overlapping Capsules preserve gap order without duplicate raw
 	assert.deepEqual(composed.filter((item) => item.role === "custom").map((item) => (item as { details: { capsuleId: string } }).details.capsuleId), ["cap-0-1", "cap-4-5"]);
 });
 
+test("active pending Emergency composes visibly without pretending Memory coverage is complete", () => {
+	const f = fixture();
+	const emergency = capsule(0, 3, {
+		id: "emergency-cap", reason: "emergency", memoryCoverage: "pending", requiresReview: true,
+	});
+	const composed = composeCapsuleContext({ branch: f.branch, messages: f.messages, activeCapsules: [emergency] });
+	assert.equal(composed.length, 3);
+	assert.deepEqual((composed[0] as { details: unknown }).details, {
+		capsuleId: "emergency-cap", startEntryId: "u1", endEntryId: "a2", sourceQuality: "raw",
+		reason: "emergency", memoryCoverage: "pending", requiresReview: true,
+	});
+	assert.match((composed[0] as { content: string }).content, /session-capsule/u);
+});
+
 test("context measurement uses one estimator for exact raw and composed signed totals", () => {
 	const f = fixture();
 	let calls = 0;
@@ -173,7 +187,7 @@ test("invalid Capsule state, coverage, overlap, content, and raw mapping fail wi
 	const cases: Array<[SessionCapsule[], AgentMessage[], ContextComposerError["code"]]> = [
 		[[capsule(0, 1, { branchId: "other" })], f.messages, "identity-mismatch"],
 		[[capsule(0, 1, { status: "inactive" })], f.messages, "invalid-capsule-state"],
-		[[capsule(0, 1, { memoryCoverage: "pending", reason: "emergency" })], f.messages, "invalid-capsule-state"],
+		[[capsule(0, 1, { memoryCoverage: "pending", reason: "emergency", requiresReview: false })], f.messages, "invalid-capsule-state"],
 		[[capsule(0, 1, { coverage: [{ entryId: "u1", sequence: 0 }, { entryId: "wrong", sequence: 1 }] })], f.messages, "invalid-coverage"],
 		[[capsule(0, 3), capsule(2, 5)], f.messages, "overlapping-capsules"],
 		[[capsule(0, 1, { content: "not-json" })], f.messages, "invalid-content"],

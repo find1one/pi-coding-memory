@@ -240,7 +240,8 @@ export class MemoryTaskScheduler {
 	private async executeRecord(record: ScheduledRecord): Promise<ScheduledTaskResult> {
 		if (record.task.type === "capsule") {
 			const barrierId = record.task.waitingForExtractionTaskId;
-			if (barrierId && this.resultsById.get(barrierId)?.status !== "completed") {
+			const barrier = barrierId ? this.resultsById.get(barrierId) : undefined;
+			if (barrierId && (!barrier || (barrier.status !== "completed" && record.task.reason !== "context-pressure"))) {
 				return { taskId: record.task.id, status: "failed", code: "extraction-barrier-not-completed" };
 			}
 		}

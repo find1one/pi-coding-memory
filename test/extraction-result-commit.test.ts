@@ -27,6 +27,20 @@ function operation(index: number, type: ExtractionOperationCommit["operationType
 	};
 }
 
+function pendingEmergency(store: ReturnType<typeof createTestMemoryStore>, id: string, branchId = "main", endSequence = 3) {
+	const ids = Array.from({ length: endSequence + 1 }, (_, index) => `e${index}`);
+	return store.createCapsule({
+		id, sessionId: "s1", branchId, mode: endSequence === 0 ? "entry" : "range",
+		reason: "emergency", sourceQuality: "raw", memoryCoverage: "pending",
+		startEntryId: ids[0], endEntryId: ids.at(-1)!, startSequence: 0, endSequence,
+		content: JSON.stringify({ goal: "Recover", currentState: "Pending", decisions: [], constraints: [], verification: [], openItems: [], sourceEntryIds: [ids[0]] }),
+		contentFingerprint: `fp-${id}`, pipelineVersion: "capsule-v1",
+		inputEstimatedTokens: 100, outputEstimatedTokens: 20, requiresReview: true,
+		coverage: ids.map((entryId, sequence) => ({ entryId, sequence })),
+		sources: [{ kind: "direct-entry", entryId: ids[0], sequence: 0 }],
+	});
+}
+
 test("atomic Extraction commit writes Active, Candidate, Evidence, Progress, and Job", (t) => {
 	const store = createTestMemoryStore();
 	t.after(() => store.close());
@@ -88,4 +102,28 @@ test("fault after Extraction effects rolls back every artifact and cursor", (t) 
 	assert.equal(store.getMemory("mem-fault"), undefined);
 	assert.equal(store.getExtractionProgress("s1", "main"), undefined);
 	assert.equal(store.getExtractionJob(job.id)?.status, "generated");
+});
+
+test("Extraction commit recovers only covered Emergency Capsules in the same transaction", (t) => {
+	const store = createTestMemoryStore();
+	t.after(() => store.close());
+	pendingEmergency(store, "covered");
+	pendingEmergency(store, "later", "main", 5);
+	pendingEmergency(store, "other", "other", 3);
+	const job = generatedJob(store, "emergency-recovery");
+	assert.throws(() => store.commitExtractionResult({
+		jobId: job.id, progress, operations: [], effects: [],
+		beforeCommitStep: (step) => { if (step === "effects") throw new Error("fault-after-recovery"); },
+	}), /fault-after-recovery/u);
+	assert.equal(store.getCapsule("covered")?.memoryCoverage, "pending");
+	assert.equal(store.listCapsuleActivationAudit("covered").length, 0);
+
+	store.commitExtractionResult({ jobId: job.id, progress, operations: [], effects: [] });
+	assert.equal(store.getCapsule("covered")?.memoryCoverage, "complete");
+	assert.equal(store.getCapsule("covered")?.recoveredAt, "2026-07-29T00:00:00.000Z");
+	assert.equal(store.getCapsule("later")?.memoryCoverage, "pending");
+	assert.equal(store.getCapsule("other")?.memoryCoverage, "pending");
+	assert.equal(store.listCapsuleActivationAudit("covered").filter((item) => item.eventType === "recovered").length, 1);
+	store.commitExtractionResult({ jobId: job.id, progress, operations: [], effects: [] });
+	assert.equal(store.listCapsuleActivationAudit("covered").filter((item) => item.eventType === "recovered").length, 1);
 });

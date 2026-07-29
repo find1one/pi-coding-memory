@@ -616,6 +616,39 @@ export class CapsuleStore {
 		});
 	}
 
+	recoverPendingEmergencyCapsulesThrough(input: {
+		readonly sessionId: string;
+		readonly branchId: string;
+		readonly endSequence: number;
+		readonly actor: CapsuleAuditActor;
+		readonly summary: string;
+	}): readonly SessionCapsule[] {
+		const sessionId = required(input.sessionId, "Session ID");
+		const branchId = required(input.branchId, "Branch ID");
+		const endSequence = nonNegativeInteger(input.endSequence, "Recovery end sequence");
+		const summary = required(input.summary, "Capsule audit summary", MAX_ERROR_CHARACTERS);
+		return this.transaction(() => {
+			const rows = this.db.prepare(`
+				SELECT id FROM session_capsules
+				WHERE session_id = ? AND branch_id = ? AND reason = 'emergency'
+					AND memory_coverage = 'pending' AND status <> 'failed' AND end_sequence <= ?
+				ORDER BY end_sequence, start_sequence, id
+			`).all(sessionId, branchId, endSequence) as unknown as Array<{ id: string }>;
+			const recovered: SessionCapsule[] = [];
+			for (const row of rows) {
+				const timestamp = this.now().toISOString();
+				const updated = this.db.prepare(`
+					UPDATE session_capsules SET memory_coverage = 'complete', recovered_at = ?
+					WHERE id = ? AND reason = 'emergency' AND memory_coverage = 'pending'
+				`).run(timestamp, row.id);
+				if (updated.changes !== 1) throw new Error(`Emergency Capsule recovery raced: ${row.id}`);
+				this.insertAudit(row.id, "recovered", input.actor, summary);
+				recovered.push(this.getCapsule(row.id)!);
+			}
+			return Object.freeze(recovered);
+		});
+	}
+
 	listActivationAudit(capsuleId?: string, limit = 500): CapsuleActivationAudit[] {
 		if (!Number.isInteger(limit) || limit <= 0 || limit > 500) throw new TypeError("Capsule audit limit must be between 1 and 500");
 		const rows = (capsuleId

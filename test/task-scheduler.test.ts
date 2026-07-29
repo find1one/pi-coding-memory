@@ -145,7 +145,7 @@ test("Capsule without a barrier executes while missing or failed barriers fail c
 	const executed: string[] = [];
 	const scheduler = new MemoryTaskScheduler(async (task) => {
 		executed.push(task.id);
-		return { taskId: task.id, status: task.id === "failed-barrier" ? "failed" : "completed" };
+		return { taskId: task.id, status: task.id.endsWith("failed-barrier") ? "failed" : "completed" };
 	});
 	const direct: MemoryTask = { id: "direct", type: "capsule", status: "queued", range: range(0, 1), reason: "manual" };
 	assert.equal((await scheduler.enqueue(direct)).status, "completed");
@@ -158,7 +158,7 @@ test("Capsule without a barrier executes while missing or failed barriers fail c
 	});
 	const failedBarrier = scheduler.enqueue(extraction("failed-barrier", 2, 3));
 	const blocked: MemoryTask = {
-		id: "blocked", type: "capsule", status: "queued", range: range(2, 3), reason: "context-pressure",
+		id: "blocked", type: "capsule", status: "queued", range: range(2, 3), reason: "agent",
 		waitingForExtractionTaskId: "failed-barrier",
 	};
 	const blockedResult = scheduler.enqueue(blocked);
@@ -167,5 +167,13 @@ test("Capsule without a barrier executes while missing or failed barriers fail c
 		taskId: "blocked", status: "failed", code: "extraction-barrier-not-completed",
 	});
 	assert.deepEqual(executed, ["direct", "failed-barrier"]);
+	const pressureBarrier = scheduler.enqueue(extraction("pressure-failed-barrier", 4, 5));
+	const pressure: MemoryTask = {
+		id: "pressure", type: "capsule", status: "queued", range: range(0, 5), reason: "context-pressure",
+		waitingForExtractionTaskId: "pressure-failed-barrier",
+	};
+	const pressureResult = scheduler.enqueue(pressure);
+	assert.equal((await pressureBarrier).status, "failed");
+	assert.equal((await pressureResult).status, "completed");
 	await scheduler.shutdown();
 });

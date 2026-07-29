@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { estimateTokens, type AgentMessage } from "@earendil-works/pi-agent-core";
 import {
 	CONFIG_DIR_NAME,
 	type ExtensionAPI,
@@ -11,7 +11,11 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { composeCapsuleContext } from "./capsule/context-composer.ts";
 import { extractCapsule, type CapsuleBundle, type CapsuleExtractionResult } from "./capsule/capsule-extractor.ts";
-import { CapsuleRunner } from "./capsule/capsule-runner.ts";
+import {
+	CapsuleRunner,
+	type CapsuleContextPressureInput,
+	type EmergencyAuthorizationRequest,
+} from "./capsule/capsule-runner.ts";
 import {
 	advanceExtractionProgress,
 	createExtractionProgress,
@@ -19,7 +23,7 @@ import {
 	type ExtractionProgress,
 } from "./domain/extraction-progress.ts";
 import { collectCompletedUserTurns, indexSessionBranch, resolveExtractionRange, type SessionBranchIndex } from "./domain/session-turns.ts";
-import type { ExtractionTask, MemoryTask, SkipTask, TaskRangeRef } from "./domain/task-types.ts";
+import type { CapsuleTask, ExtractionTask, MemoryTask, SkipTask, TaskRangeRef } from "./domain/task-types.ts";
 import { deriveTriggerIntent, type ManualExtractionScope } from "./domain/trigger-rules.ts";
 import { ExtractionRunner } from "./extraction/extraction-runner.ts";
 import { extractMemoryOperations, type ParsedMemoryOperations } from "./extraction/memory-extractor.ts";
@@ -33,7 +37,12 @@ import {
 	promptExcerpt,
 } from "./format.ts";
 import { memoryHelpText, reviewAndCommitMemoryOperations, showMemoryManager } from "./memory-manager.ts";
-import { capsuleDetailMarkdown, capsuleListMarkdown, capsuleRawRecoveryPreview } from "./memory-manager-markdown.ts";
+import {
+	capsuleDetailMarkdown,
+	capsuleListMarkdown,
+	capsuleRawRecoveryPreview,
+	emergencyAuthorizationMarkdown,
+} from "./memory-manager-markdown.ts";
 import { ArtifactLineageService } from "./management/artifact-lineage.ts";
 import { createPiMemoryAssistant, type MemoryAssistant } from "./management/memory-assistant.ts";
 import { createMemoryToolRegistry } from "./management/memory-tools.ts";
@@ -93,6 +102,8 @@ interface RuntimeState {
 	gitBranch?: string;
 	selection?: RetrievalSelection;
 	promptExcerpt?: string;
+	readonly pressureByTaskId: Map<string, CapsuleContextPressureInput>;
+	readonly emergencyByTaskId: Map<string, EmergencyAuthorizationRequest>;
 	accepting: boolean;
 	closed: boolean;
 }
@@ -220,7 +231,21 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 			const state = runtime;
 			if (!state || state.closed) return { taskId: task.id, status: "cancelled" };
 			if (task.type === "extraction") return state.runner.runScheduled(task, control);
-			if (task.type === "capsule") return state.capsuleRunner.runScheduled(task, control);
+			if (task.type === "capsule") {
+				const pressure = state.pressureByTaskId.get(task.id);
+				if (!pressure) return state.capsuleRunner.runScheduled(task, control);
+				state.pressureByTaskId.delete(task.id);
+				const result = await state.capsuleRunner.runForContextPressure(task, control.signal, pressure, control);
+				if (result.authorizationRequest) state.emergencyByTaskId.set(task.id, result.authorizationRequest);
+				if (result.status === "completed" || result.status === "completed-without-change") {
+					return { taskId: task.id, status: "completed", ...(result.code ? { code: result.code } : {}) };
+				}
+				return {
+					taskId: task.id,
+					status: result.status === "cancelled" ? "cancelled" : "failed",
+					...(result.code ? { code: result.code } : {}),
+				};
+			}
 			if (task.type === "skip") {
 				if (!task.confirmedByUser) return { taskId: task.id, status: "failed", code: "skip-not-confirmed" };
 				const branch = branchForState(state);
@@ -316,6 +341,7 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 					store, sessionId: ctx.sessionManager.getSessionId(),
 					piBranchId: "root",
 					runner, capsuleRunner, scheduler, mutationLock, coordinator, ctx,
+					pressureByTaskId: new Map(), emergencyByTaskId: new Map(),
 					gitBranch: await currentGitBranch(ctx.cwd), accepting: true, closed: false,
 				};
 				runtime = state;
@@ -341,6 +367,7 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 			startEntryId: string,
 			endEntryId: string,
 			reason: "agent" | "context-pressure" | "manual",
+			pressure?: CapsuleContextPressureInput,
 		): Promise<readonly ScheduledTaskResult[]> => {
 			state.ctx = ctx;
 			const branch = branchForState(state);
@@ -351,7 +378,11 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 				turns: collectCompletedUserTurns(branch),
 			});
 			if (!intent) return [];
-			return enqueueTasks(state, tasksFromIntent({ intent, branch, progress, factory: { createId: createTaskId } }).tasks);
+			const tasks = tasksFromIntent({ intent, branch, progress, factory: { createId: createTaskId } }).tasks;
+			if (pressure) {
+				for (const task of tasks) if (task.type === "capsule") state.pressureByTaskId.set(task.id, pressure);
+			}
+			return enqueueTasks(state, tasks);
 		};
 
 		const runManualExtraction = async (state: RuntimeState, ctx: ExtensionCommandContext, scope: ManualExtractionScope): Promise<void> => {
@@ -599,11 +630,63 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 			if (!state?.accepting) return;
 			try {
 				const branch = branchForState(state);
-				const progress = progressFor(state, branch);
-				if (progress.processedThroughSequence < 0 || !progress.processedThroughEntryId) return;
-				const firstTurn = collectCompletedUserTurns(branch)[0];
-				if (!firstTurn || firstTurn.startSequence > progress.processedThroughSequence) return;
-				await requestCapsule(state, ctx, firstTurn.startEntryId, progress.processedThroughEntryId, "context-pressure");
+				const turns = collectCompletedUserTurns(branch);
+				const firstTurn = turns[0];
+				const lastTurn = turns.at(-1);
+				const usage = ctx.getContextUsage?.();
+				if (!firstTurn || !lastTurn || !usage || usage.tokens === null) return;
+				const reserve = Math.min(
+					Math.max(1_024, ctx.model?.maxTokens ?? 4_096),
+					Math.max(1, Math.floor(usage.contextWindow * 0.25)),
+				);
+				const pressure: CapsuleContextPressureInput = {
+					estimatedContextTokens: usage.tokens,
+					contextWindowTokens: usage.contextWindow,
+					nextCallReserveTokens: reserve,
+					estimationErrorRatio: 0.1,
+					softThresholdRatio: 0.75,
+					hardThresholdRatio: 0.9,
+					estimateMessageTokens: estimateTokens,
+				};
+				const results = await requestCapsule(
+					state, ctx, firstTurn.startEntryId, lastTurn.endEntryId, "context-pressure", pressure,
+				);
+				const authorizationResult = results.find((result) => result.code === "emergency-authorization-required");
+				const authorization = authorizationResult
+					? state.emergencyByTaskId.get(authorizationResult.taskId)
+					: undefined;
+				if (!authorization) return;
+				state.emergencyByTaskId.delete(authorization.taskId);
+				const warning = emergencyAuthorizationMarkdown(authorization);
+				if (!ctx.hasUI) {
+					state.capsuleRunner.discardEmergencyAuthorization(authorization.id);
+					ctx.ui.notify(`Emergency Capsule authorization required; current call stopped.\n${warning}`, "error");
+					ctx.abort();
+					return;
+				}
+				const confirmed = await ctx.ui.confirm("一次性授权 Emergency Capsule？", warning);
+				if (!confirmed) {
+					state.capsuleRunner.discardEmergencyAuthorization(authorization.id);
+					ctx.ui.notify("Emergency Capsule 未授权；当前调用已停止。", "warning");
+					ctx.abort();
+					return;
+				}
+				const emergencyTask: CapsuleTask = {
+					id: authorization.taskId,
+					type: "capsule",
+					status: "waiting-for-confirmation",
+					reason: "context-pressure",
+					range: authorization.range,
+				};
+				const emergency = await state.capsuleRunner.runEmergency(
+					emergencyTask, authorization.id, AbortSignal.timeout(45_000),
+				);
+				if (emergency.status === "completed") {
+					ctx.ui.notify(`Emergency Capsule ${emergency.capsuleId} 已激活；Memory coverage 仍待补提取。`, "warning");
+				} else {
+					ctx.ui.notify(`Emergency Capsule 失败：${emergency.code ?? emergency.status}；当前调用已停止。`, "error");
+					ctx.abort();
+				}
 			} catch (error) {
 				if (ctx.hasUI) ctx.ui.notify(`Context-pressure Capsule unavailable: ${error instanceof Error ? error.message : String(error)}`, "warning");
 			}

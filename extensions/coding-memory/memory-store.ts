@@ -2086,7 +2086,18 @@ export class MemoryStore {
 			jobId: input.jobId,
 			progress: input.progress,
 			operations: input.operations,
-			applyEffects: () => this.applyExtractionEffects(input.jobId, input.effects),
+			applyEffects: () => {
+				this.applyExtractionEffects(input.jobId, input.effects);
+				if (this.scope === "project" && input.progress.processedThroughSequence >= 0) {
+					this.capsuleStore.recoverPendingEmergencyCapsulesThrough({
+						sessionId: input.progress.sessionId,
+						branchId: input.progress.branchId,
+						endSequence: input.progress.processedThroughSequence,
+						actor: "system",
+						summary: `Raw Memory Extraction recovered through sequence ${input.progress.processedThroughSequence}`,
+					});
+				}
+			},
 			beforeCommitStep: input.beforeCommitStep,
 		});
 	}
@@ -2179,6 +2190,10 @@ export class MemoryStore {
 
 	markCapsuleMemoryCoverageComplete(id: string, actor: CapsuleAuditActor, summary: string): SessionCapsule {
 		return this.requireProjectCapsules().markMemoryCoverageComplete(id, actor, summary);
+	}
+
+	recoverPendingEmergencyCapsulesThrough(input: Parameters<CapsuleStore["recoverPendingEmergencyCapsulesThrough"]>[0]) {
+		return this.requireProjectCapsules().recoverPendingEmergencyCapsulesThrough(input);
 	}
 
 	listCapsuleActivationAudit(capsuleId?: string, limit?: number) {
