@@ -70,6 +70,35 @@ test("lifecycle uses one five-turn Extraction pipeline and registers no Sidecar 
 	assert.equal(project.getExtractionProgress("s1", "root")?.processedThroughSequence, 9);
 });
 
+test("reinitializing the same linear Session keeps the stable Progress identity", async () => {
+	const project = createTestMemoryStore();
+	const originalClose = project.close.bind(project);
+	project.close = (() => {}) as typeof project.close;
+	let llmCalls = 0;
+	const app = harness();
+	const dependencies = {
+		createProjectStore: () => project,
+		createGlobalStore: () => undefined,
+		extract: async () => { llmCalls += 1; return { proposals: [], rejects: [] }; },
+	};
+	createCodingMemoryExtension(dependencies)(app.pi as never);
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	for (let turn = 1; turn <= 5; turn += 1) {
+		const parentId = app.entries.at(-1)?.id ?? null;
+		app.entries.push({ type: "message", id: `u${turn}`, parentId, timestamp: "2026-07-29T00:00:00.000Z", message: { role: "user", content: `request ${turn}`, timestamp: 1 } });
+		app.entries.push(assistant(`a${turn}`, `u${turn}`, `answer ${turn}`));
+	}
+	await app.handlers.get("agent_settled")?.({ type: "agent_settled" }, app.context);
+	await app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, app.context);
+	createCodingMemoryExtension(dependencies)(app.pi as never);
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "reload" }, app.context);
+	await app.handlers.get("agent_settled")?.({ type: "agent_settled" }, app.context);
+	assert.equal(llmCalls, 1);
+	assert.equal(project.getExtractionProgress("s1", "root")?.processedThroughSequence, 9);
+	await app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context);
+	originalClose();
+});
+
 test("manual current extraction uses manual-review Policy and creates only Candidates", async (t) => {
 	const project = createTestMemoryStore();
 	const app = harness();

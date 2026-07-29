@@ -266,7 +266,7 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 				const scheduler = new MemoryTaskScheduler(executeTask);
 				state = {
 					store, sessionId: ctx.sessionManager.getSessionId(),
-					piBranchId: ctx.sessionManager.getLeafId() ?? "root",
+					piBranchId: "root",
 					runner, scheduler, ctx, gitBranch: await currentGitBranch(ctx.cwd), accepting: true, closed: false,
 				};
 				runtime = state;
