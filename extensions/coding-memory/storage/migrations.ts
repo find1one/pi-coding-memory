@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export const LATEST_MEMORY_SCHEMA_VERSION = 8;
+export const LATEST_MEMORY_SCHEMA_VERSION = 9;
 
 function withImmediateTransaction(db: DatabaseSync, operation: () => void): void {
 	db.exec("BEGIN IMMEDIATE");
@@ -237,4 +237,71 @@ export function migrateToVersionEight(db: DatabaseSync, beforeVersionCommit?: ()
 	} finally {
 		if (foreignKeysEnabled) db.exec("PRAGMA foreign_keys = ON");
 	}
+}
+
+export function migrateToVersionNine(db: DatabaseSync, beforeVersionCommit?: () => void): void {
+	const version = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+	if (version >= 9) return;
+	if (version !== 8) throw new Error(`Schema v9 migration requires schema v8, received v${version}`);
+
+	withImmediateTransaction(db, () => {
+		db.exec(`
+			CREATE TABLE memory_change_sets (
+				id TEXT PRIMARY KEY,
+				status TEXT NOT NULL CHECK (status IN (
+					'draft', 'awaiting-confirmation', 'committed', 'rejected', 'stale', 'failed'
+				)),
+				risk_level TEXT NOT NULL CHECK (risk_level IN ('normal', 'strong')),
+				created_by TEXT NOT NULL CHECK (created_by IN ('user', 'memory-llm', 'manual-ui')),
+				summary TEXT NOT NULL CHECK (length(trim(summary)) > 0 AND length(summary) <= 2000),
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				confirmed_at TEXT,
+				completed_at TEXT
+			);
+			CREATE INDEX memory_change_sets_status_updated
+				ON memory_change_sets(status, updated_at DESC);
+
+			CREATE TABLE memory_change_operations (
+				operation_id TEXT PRIMARY KEY,
+				change_set_id TEXT NOT NULL REFERENCES memory_change_sets(id) ON DELETE CASCADE,
+				operation_index INTEGER NOT NULL CHECK (operation_index >= 0),
+				operation_type TEXT NOT NULL CHECK (length(trim(operation_type)) > 0),
+				typed_operation_json TEXT NOT NULL CHECK (
+					json_valid(typed_operation_json) AND json_type(typed_operation_json) = 'object'
+				),
+				before_hash TEXT,
+				before_version INTEGER CHECK (before_version IS NULL OR before_version >= 0),
+				before_snapshot_json TEXT CHECK (
+					before_snapshot_json IS NULL OR (
+						json_valid(before_snapshot_json) AND json_type(before_snapshot_json) = 'object'
+					)
+				),
+				after_preview_json TEXT NOT NULL CHECK (
+					json_valid(after_preview_json) AND json_type(after_preview_json) = 'object'
+				),
+				CHECK ((before_hash IS NULL) = (before_version IS NULL)),
+				UNIQUE (change_set_id, operation_index)
+			);
+			CREATE INDEX memory_change_operations_change_set
+				ON memory_change_operations(change_set_id, operation_index);
+
+			CREATE TABLE memory_management_audit (
+				id TEXT PRIMARY KEY,
+				change_set_id TEXT NOT NULL REFERENCES memory_change_sets(id) ON DELETE CASCADE,
+				event_type TEXT NOT NULL CHECK (event_type IN (
+					'awaiting-confirmation', 'committed', 'rejected', 'stale', 'failed'
+				)),
+				actor TEXT NOT NULL CHECK (actor IN ('user', 'memory-llm', 'manual-ui')),
+				summary TEXT NOT NULL CHECK (length(trim(summary)) > 0 AND length(summary) <= 2000),
+				created_at TEXT NOT NULL
+			);
+			CREATE INDEX memory_management_audit_change_set
+				ON memory_management_audit(change_set_id, created_at DESC, id DESC);
+		`);
+		const violations = db.prepare("PRAGMA foreign_key_check").all();
+		if (violations.length > 0) throw new Error("Schema v9 migration failed foreign-key validation");
+		beforeVersionCommit?.();
+		db.exec("PRAGMA user_version = 9");
+	});
 }
