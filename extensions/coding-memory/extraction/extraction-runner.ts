@@ -15,6 +15,7 @@ import {
 } from "../domain/session-turns.ts";
 import type { ExtractionTask } from "../domain/task-types.ts";
 import type { MemoryRecord, ExtractionArtifactEffect, MemoryType, MemoryScope } from "../memory-store.ts";
+import type { MemoryMutationLock } from "../management/mutation-coordinator.ts";
 import type { ScopedMemoryStore } from "../scoped-memory-store.ts";
 import type { ExtractionOperationCommit } from "../storage/extraction-store.ts";
 import type { ScheduledTaskResult, SchedulerTaskControl } from "../workflow/task-scheduler.ts";
@@ -30,6 +31,7 @@ export interface ExtractionRunnerDependencies {
 	readonly pipelineVersion: string;
 	readonly projectPath: string;
 	readonly candidateTtlDays?: number;
+	readonly mutationLock?: MemoryMutationLock;
 }
 
 export interface ExtractionRunResult {
@@ -241,48 +243,53 @@ export class ExtractionRunner {
 			}
 		}
 
-		signal.throwIfAborted();
-		commitControl?.enterCommitGate();
-		try {
-			const selectedEvidence = typeof candidateOnlyEntryIds === "function"
-				? candidateOnlyEntryIds()
-				: candidateOnlyEntryIds;
-			const results = evaluateMemoryPolicy(proposals, {
-				mode: task.mode,
-				bundle,
-				candidateOnlyEvidenceEntryIds: selectedEvidence,
-			});
-			const ttl = this.dependencies.candidateTtlDays ?? 7;
-			const expiresAt = new Date(now().getTime() + ttl * 86_400_000).toISOString();
-			const commit = declarations({
-				jobId: claimed.job.id, results, bundle, sourceSessionId: range.sessionId, expiresAt, store,
-			});
-			const outcome = results.length === 0 ? "valid-empty-committed" :
-				task.mode === "automatic" ? "automatic-committed" : "manual-review-committed";
-			const advanced = advanceExtractionProgress({
-				progress,
-				range,
-				allTurns: collectCompletedUserTurns(branch),
-				outcome,
-				updatedAt: now().toISOString(),
-			});
-			store.commitExtractionResult({
-				jobId: claimed.job.id,
-				progress: advanced,
-				operations: commit.operations,
-				effects: commit.effects,
-			});
-			return {
-				taskId: task.id,
-				jobId: claimed.job.id,
-				status: "committed",
-				reused: false,
-				recovered,
-				operationCount: commit.operations.length,
-			};
-		} finally {
-			commitControl?.leaveCommitGate();
-		}
+		const commitResult = (): ExtractionRunResult => {
+			signal.throwIfAborted();
+			commitControl?.enterCommitGate();
+			try {
+				const selectedEvidence = typeof candidateOnlyEntryIds === "function"
+					? candidateOnlyEntryIds()
+					: candidateOnlyEntryIds;
+				const results = evaluateMemoryPolicy(proposals, {
+					mode: task.mode,
+					bundle,
+					candidateOnlyEvidenceEntryIds: selectedEvidence,
+				});
+				const ttl = this.dependencies.candidateTtlDays ?? 7;
+				const expiresAt = new Date(now().getTime() + ttl * 86_400_000).toISOString();
+				const commit = declarations({
+					jobId: claimed.job.id, results, bundle, sourceSessionId: range.sessionId, expiresAt, store,
+				});
+				const outcome = results.length === 0 ? "valid-empty-committed" :
+					task.mode === "automatic" ? "automatic-committed" : "manual-review-committed";
+				const advanced = advanceExtractionProgress({
+					progress,
+					range,
+					allTurns: collectCompletedUserTurns(branch),
+					outcome,
+					updatedAt: now().toISOString(),
+				});
+				store.commitExtractionResult({
+					jobId: claimed.job.id,
+					progress: advanced,
+					operations: commit.operations,
+					effects: commit.effects,
+				});
+				return {
+					taskId: task.id,
+					jobId: claimed.job.id,
+					status: "committed",
+					reused: false,
+					recovered,
+					operationCount: commit.operations.length,
+				};
+			} finally {
+				commitControl?.leaveCommitGate();
+			}
+		};
+		return this.dependencies.mutationLock
+			? this.dependencies.mutationLock.runExclusive(commitResult, signal)
+			: commitResult();
 	}
 
 	async runScheduled(task: ExtractionTask, control: SchedulerTaskControl): Promise<ScheduledTaskResult> {

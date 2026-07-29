@@ -4,6 +4,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { indexSessionBranch } from "../extensions/coding-memory/domain/session-turns.ts";
 import type { ExtractionTask } from "../extensions/coding-memory/domain/task-types.ts";
 import { ExtractionRunner } from "../extensions/coding-memory/extraction/extraction-runner.ts";
+import { SerialMemoryMutationLock, type MemoryMutationLock } from "../extensions/coding-memory/management/mutation-coordinator.ts";
 import { ScopedMemoryStore } from "../extensions/coding-memory/scoped-memory-store.ts";
 import { MemoryTaskScheduler } from "../extensions/coding-memory/workflow/task-scheduler.ts";
 import { createTestMemoryStore } from "./helpers.ts";
@@ -24,7 +25,10 @@ function task(mode: ExtractionTask["mode"] = "automatic"): ExtractionTask {
 	} };
 }
 
-function fixture(extract: ConstructorParameters<typeof ExtractionRunner>[0]["extract"]) {
+function fixture(
+	extract: ConstructorParameters<typeof ExtractionRunner>[0]["extract"],
+	mutationLock?: MemoryMutationLock,
+) {
 	const project = createTestMemoryStore();
 	const store = new ScopedMemoryStore({ project });
 	const runner = new ExtractionRunner({
@@ -36,9 +40,69 @@ function fixture(extract: ConstructorParameters<typeof ExtractionRunner>[0]["ext
 		pipelineVersion: "memory-v2",
 		projectPath: "/workspace/example",
 		candidateTtlDays: 7,
+		mutationLock,
 	});
 	return { project, store, runner };
 }
+
+test("Extraction performs LLM work outside the shared lock and serializes its commit", async (t) => {
+	const lock = new SerialMemoryMutationLock();
+	let release!: () => void;
+	let blocked!: () => void;
+	const blockerEntered = new Promise<void>((resolve) => { blocked = resolve; });
+	const blockerGate = new Promise<void>((resolve) => { release = resolve; });
+	const blocker = lock.runExclusive(async () => { blocked(); await blockerGate; });
+	await blockerEntered;
+	let extracted!: () => void;
+	const extractionFinished = new Promise<void>((resolve) => { extracted = resolve; });
+	const { project, runner } = fixture(async () => {
+		extracted();
+		return { proposals: [{
+			action: "create", type: "workflow", scope: "project", content: "Run tests",
+			evidenceEntryIds: ["e1", "e3"], confidence: 0.99, rationale: "explicit and verified",
+		}], rejects: [] };
+	}, lock);
+	t.after(() => project.close());
+	const running = runner.run(task(), new AbortController().signal);
+	await extractionFinished;
+	await Promise.resolve();
+	assert.equal(project.listMemories().length, 0);
+	release();
+	await blocker;
+	assert.equal((await running).status, "committed");
+	assert.equal(project.listMemories().length, 1);
+});
+
+test("Extraction cancelled while waiting for the shared lock never enters commit", async (t) => {
+	const lock = new SerialMemoryMutationLock();
+	let release!: () => void;
+	let blocked!: () => void;
+	const blockerEntered = new Promise<void>((resolve) => { blocked = resolve; });
+	const blocker = lock.runExclusive(async () => {
+		blocked();
+		await new Promise<void>((resolve) => { release = resolve; });
+	});
+	await blockerEntered;
+	let extracted!: () => void;
+	const extractionFinished = new Promise<void>((resolve) => { extracted = resolve; });
+	const { project, runner } = fixture(async () => {
+		extracted();
+		return { proposals: [{
+			action: "create", type: "workflow", scope: "project", content: "Run tests",
+			evidenceEntryIds: ["e1", "e3"], confidence: 0.99, rationale: "explicit and verified",
+		}], rejects: [] };
+	}, lock);
+	t.after(() => project.close());
+	const controller = new AbortController();
+	const running = runner.run(task(), controller.signal);
+	await extractionFinished;
+	controller.abort(new Error("cancelled-before-commit-lock"));
+	release();
+	await blocker;
+	await assert.rejects(running, /cancelled-before-commit-lock|aborted/iu);
+	assert.equal(project.listMemories().length, 0);
+	assert.equal(project.getExtractionProgress("s1", "main"), undefined);
+});
 
 test("first run commits Active Memory and progress; identical replay skips LLM and effects", async (t) => {
 	let calls = 0;

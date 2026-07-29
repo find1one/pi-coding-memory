@@ -30,6 +30,10 @@ import {
 } from "./format.ts";
 import { memoryHelpText, showMemoryManager } from "./memory-manager.ts";
 import {
+	SerialMemoryMutationLock,
+	type MemoryMutationLock,
+} from "./management/mutation-coordinator.ts";
+import {
 	type AddMemoryInput,
 	isMemoryStatus,
 	isMemoryType,
@@ -55,6 +59,7 @@ export interface CodingMemoryRuntimeDependencies {
 	) => Promise<ParsedMemoryOperations>;
 	readonly now?: () => Date;
 	readonly createTaskId?: () => string;
+	readonly createMutationLock?: () => MemoryMutationLock;
 }
 
 interface RuntimeState {
@@ -63,6 +68,7 @@ interface RuntimeState {
 	readonly piBranchId: string;
 	readonly runner: ExtractionRunner;
 	readonly scheduler: MemoryTaskScheduler;
+	readonly mutationLock: MemoryMutationLock;
 	ctx: ExtensionContext;
 	gitBranch?: string;
 	selection?: RetrievalSelection;
@@ -247,6 +253,7 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 					globalError = error instanceof Error ? error.message : String(error);
 				}
 				const store = new ScopedMemoryStore({ project: projectStore, global: globalStore, globalError });
+				const mutationLock = dependencies.createMutationLock?.() ?? new SerialMemoryMutationLock();
 				let state!: RuntimeState;
 				const runner = new ExtractionRunner({
 					store,
@@ -262,12 +269,14 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 					pipelineVersion: PIPELINE_VERSION,
 					projectPath: ctx.cwd,
 					candidateTtlDays: store.getCandidateTtlDays(),
+					mutationLock,
 				});
 				const scheduler = new MemoryTaskScheduler(executeTask);
 				state = {
 					store, sessionId: ctx.sessionManager.getSessionId(),
 					piBranchId: "root",
-					runner, scheduler, ctx, gitBranch: await currentGitBranch(ctx.cwd), accepting: true, closed: false,
+					runner, scheduler, mutationLock, ctx,
+					gitBranch: await currentGitBranch(ctx.cwd), accepting: true, closed: false,
 				};
 				runtime = state;
 			} catch (error) {
