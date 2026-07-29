@@ -3,6 +3,13 @@ import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_TOKEN_BUDGET, isMemoryTokenBudget, type MemoryTokenBudget } from "./retrieval.ts";
+import {
+	ExtractionStore,
+	type ExtractionJobIdentity,
+	type ExtractionOperationCommit,
+} from "./storage/extraction-store.ts";
+import { LATEST_MEMORY_SCHEMA_VERSION, migrateToVersionSeven } from "./storage/migrations.ts";
+import type { ExtractionProgress } from "./domain/extraction-progress.ts";
 
 export const MEMORY_TYPES = [
 	"general",
@@ -308,11 +315,9 @@ interface MemoryRecoveryOperationRow {
 export interface MemoryStoreOptions {
 	databasePath?: string;
 	now?: () => Date;
-	createId?: (prefix: "mem" | "inj" | "ext" | "cand" | "occ" | "rec" | "rev") => string;
+	createId?: (prefix: "mem" | "inj" | "ext" | "cand" | "occ" | "rec" | "rev" | "job" | "att") => string;
 	scope?: MemoryScope;
 }
-
-const SCHEMA_VERSION = 6;
 
 function normalizeContent(content: string): string {
 	const normalized = content.trim();
@@ -338,7 +343,8 @@ export class MemoryStore {
 	private readonly db: DatabaseSync;
 	private readonly repositoryPath: string;
 	private readonly now: () => Date;
-	private readonly createId: (prefix: "mem" | "inj" | "ext" | "cand" | "occ" | "rec" | "rev") => string;
+	private readonly createId: (prefix: "mem" | "inj" | "ext" | "cand" | "occ" | "rec" | "rev" | "job" | "att") => string;
+	private readonly extractionStore: ExtractionStore;
 	readonly scope: MemoryScope;
 	private closed = false;
 
@@ -352,6 +358,7 @@ export class MemoryStore {
 		this.db = new DatabaseSync(databasePath);
 		try {
 			this.initialize();
+			this.extractionStore = new ExtractionStore(this.db, { now: this.now, createId: this.createId });
 		} catch (error) {
 			this.db.close();
 			this.closed = true;
@@ -361,9 +368,9 @@ export class MemoryStore {
 
 	private initialize(): void {
 		const versionRow = this.db.prepare("PRAGMA user_version").get() as { user_version: number };
-		if (versionRow.user_version > SCHEMA_VERSION) {
+		if (versionRow.user_version > LATEST_MEMORY_SCHEMA_VERSION) {
 			throw new Error(
-				`Memory database schema ${versionRow.user_version} is newer than supported schema ${SCHEMA_VERSION}`,
+				`Memory database schema ${versionRow.user_version} is newer than supported schema ${LATEST_MEMORY_SCHEMA_VERSION}`,
 			);
 		}
 		this.db.exec("PRAGMA journal_mode = WAL");
@@ -375,6 +382,7 @@ export class MemoryStore {
 		if (versionRow.user_version < 4) this.migrateToVersionFour();
 		if (versionRow.user_version < 5) this.migrateToVersionFive();
 		if (versionRow.user_version < 6) this.migrateToVersionSix();
+		if (versionRow.user_version < 7) migrateToVersionSeven(this.db);
 	}
 
 	private migrateToVersionOne(): void {
@@ -1560,6 +1568,63 @@ export class MemoryStore {
 			.run(timestamp, id);
 		if (result.changes === 0) throw new Error(`Pending recovery operation not found: ${id}`);
 		return this.getRecoveryOperation(id)!;
+	}
+
+	claimExtractionJob(identity: ExtractionJobIdentity) {
+		return this.extractionStore.claimJob(identity);
+	}
+
+	getExtractionJob(id: string) {
+		return this.extractionStore.getJob(id);
+	}
+
+	getExtractionJobByKey(key: string) {
+		return this.extractionStore.getJobByKey(key);
+	}
+
+	markExtractionJobRunning(id: string) {
+		return this.extractionStore.markJobRunning(id);
+	}
+
+	saveGeneratedExtractionProposals(id: string, proposals: readonly unknown[]) {
+		return this.extractionStore.saveGeneratedProposals(id, proposals);
+	}
+
+	markExtractionJobFailed(id: string, category: string, redactedMessage: string) {
+		return this.extractionStore.markJobFailed(id, category, redactedMessage);
+	}
+
+	startExtractionAttempt(jobId: string, metadata: { provider?: string; model?: string } = {}) {
+		return this.extractionStore.startAttempt(jobId, metadata);
+	}
+
+	finishExtractionAttempt(
+		id: string,
+		input:
+			| { status: "llm-succeeded" }
+			| { status: "failed" | "interrupted"; errorCategory: string; redactedError: string },
+	) {
+		return this.extractionStore.finishAttempt(id, input);
+	}
+
+	listExtractionAttempts(jobId: string) {
+		return this.extractionStore.listAttempts(jobId);
+	}
+
+	getExtractionProgress(sessionId: string, branchId: string) {
+		return this.extractionStore.getProgress(sessionId, branchId);
+	}
+
+	putExtractionProgress(progress: ExtractionProgress) {
+		return this.extractionStore.putProgress(progress);
+	}
+
+	commitExtractionJob(input: {
+		jobId: string;
+		progress: ExtractionProgress;
+		operations: readonly ExtractionOperationCommit[];
+	}) {
+		return this.extractionStore.commitJob(input);
 	}
 
 	deleteInjectionAudit(id: string): void {

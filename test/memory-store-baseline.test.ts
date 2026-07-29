@@ -14,10 +14,10 @@ function startRun(store: ReturnType<typeof createTestMemoryStore>, fingerprint: 
 	});
 }
 
-test("fresh stores migrate to schema v6", (t) => {
+test("fresh stores migrate to schema v7", (t) => {
 	const store = createTestMemoryStore();
 	t.after(() => store.close());
-	assert.equal(store.getSchemaVersion(), 6);
+	assert.equal(store.getSchemaVersion(), 7);
 });
 
 test("active project memories are returned and disabled memories are excluded", (t) => {
@@ -54,6 +54,24 @@ test("duplicate extraction fingerprints are ignored", (t) => {
 	t.after(() => store.close());
 	assert.ok(startRun(store, "fingerprint-1"));
 	assert.equal(startRun(store, "fingerprint-1"), undefined);
+});
+
+test("schema v7 extraction APIs share the MemoryStore database", (t) => {
+	const store = createTestMemoryStore();
+	t.after(() => store.close());
+	const claimed = store.claimExtractionJob({
+		sessionId: "session-1",
+		branchId: "branch-1",
+		startEntryId: "entry-1",
+		endEntryId: "entry-5",
+		startSequence: 1,
+		endSequence: 5,
+		mode: "automatic",
+		contentFingerprint: "content-fingerprint",
+		pipelineVersion: "memory-v2",
+	});
+	assert.equal(claimed.created, true);
+	assert.equal(store.getExtractionJob(claimed.job.id)?.extractionKey, claimed.job.extractionKey);
 });
 
 test("accepting a project candidate creates active memory and closes the candidate", (t) => {

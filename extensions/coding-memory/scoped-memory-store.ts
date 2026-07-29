@@ -13,6 +13,8 @@ import type {
 	MemoryStore,
 	StartExtractionRunInput,
 } from "./memory-store.ts";
+import type { ExtractionProgress } from "./domain/extraction-progress.ts";
+import type { ExtractionJobIdentity, ExtractionOperationCommit } from "./storage/extraction-store.ts";
 
 export interface MemoryListItem {
 	memory: MemoryRecord;
@@ -337,6 +339,63 @@ export class ScopedMemoryStore {
 
 	writeInjectionAudit(input: InjectionAuditInput): string {
 		return this.project.writeInjectionAudit(input);
+	}
+
+	claimExtractionJob(identity: ExtractionJobIdentity) {
+		return this.project.claimExtractionJob(identity);
+	}
+
+	getExtractionJob(id: string) {
+		return this.project.getExtractionJob(id);
+	}
+
+	getExtractionJobByKey(key: string) {
+		return this.project.getExtractionJobByKey(key);
+	}
+
+	markExtractionJobRunning(id: string) {
+		return this.project.markExtractionJobRunning(id);
+	}
+
+	saveGeneratedExtractionProposals(id: string, proposals: readonly unknown[]) {
+		return this.project.saveGeneratedExtractionProposals(id, proposals);
+	}
+
+	markExtractionJobFailed(id: string, category: string, redactedMessage: string) {
+		return this.project.markExtractionJobFailed(id, category, redactedMessage);
+	}
+
+	startExtractionAttempt(jobId: string, metadata: { provider?: string; model?: string } = {}) {
+		return this.project.startExtractionAttempt(jobId, metadata);
+	}
+
+	finishExtractionAttempt(
+		id: string,
+		input:
+			| { status: "llm-succeeded" }
+			| { status: "failed" | "interrupted"; errorCategory: string; redactedError: string },
+	) {
+		return this.project.finishExtractionAttempt(id, input);
+	}
+
+	listExtractionAttempts(jobId: string) {
+		return this.project.listExtractionAttempts(jobId);
+	}
+
+	getExtractionProgress(sessionId: string, branchId: string) {
+		return this.project.getExtractionProgress(sessionId, branchId);
+	}
+
+	putExtractionProgress(progress: ExtractionProgress) {
+		return this.project.putExtractionProgress(progress);
+	}
+
+	commitExtractionJob(input: {
+		jobId: string;
+		progress: ExtractionProgress;
+		operations: readonly ExtractionOperationCommit[];
+	}) {
+		return this.project.commitExtractionJob(input);
 	}
 
 	deleteInjectionAudit(id: string): void {
