@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ProposedMemoryCandidate } from "./memory-extractor.ts";
+import type { ProposedMemoryCandidate } from "./extraction/memory-extractor.ts";
 import type {
 	AddMemoryCandidateInput,
 	MemoryGenerationMode,
@@ -12,6 +12,8 @@ import type { ScopedMemoryStore } from "./scoped-memory-store.ts";
 export interface SecretMatch {
 	kind: string;
 	value: string;
+	start: number;
+	end: number;
 }
 
 const SECRET_PATTERNS: Array<{ kind: string; pattern: RegExp }> = [
@@ -47,7 +49,10 @@ export function findLikelySecrets(value: string): SecretMatch[] {
 	for (const { kind, pattern } of SECRET_PATTERNS) {
 		pattern.lastIndex = 0;
 		for (const match of value.matchAll(pattern)) {
-			if (match[0]) matches.push({ kind, value: match[0] });
+			if (match[0]) {
+				const start = match.index ?? 0;
+				matches.push({ kind, value: match[0], start, end: start + match[0].length });
+			}
 		}
 	}
 	return matches;
