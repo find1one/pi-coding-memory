@@ -54,6 +54,7 @@ function harness(options: {
 	const pi = {
 		on: (event: string, handler: (...args: any[]) => any) => { handlers.set(event, handler); },
 		registerCommand: (name: string, options: { handler: (args: string, ctx: any) => Promise<void> }) => commands.set(name, options.handler),
+		registerTool: () => {},
 		registerEntryRenderer: () => {}, appendEntry: () => {},
 		exec: async () => ({ code: 0, stdout: "main\n", stderr: "" }),
 	};

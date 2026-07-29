@@ -16,6 +16,13 @@ import {
 	type TransitionMemoryChangeSetInput,
 } from "./storage/management-store.ts";
 import {
+	CapsuleStore,
+	type CapsuleAuditActor,
+	type CreateCapsuleInput,
+	type CreateFailedCapsuleInput,
+	type SessionCapsule,
+} from "./storage/capsule-store.ts";
+import {
 	LATEST_MEMORY_SCHEMA_VERSION,
 	migrateToVersionEight,
 	migrateToVersionNine,
@@ -443,7 +450,7 @@ export interface MemoryStoreOptions {
 
 export type MemoryStoreIdPrefix =
 	| "mem" | "inj" | "ext" | "cand" | "occ" | "evid" | "rec" | "rev"
-	| "job" | "att" | "mcs" | "maud";
+	| "job" | "att" | "mcs" | "maud" | "cap" | "caa";
 
 function normalizeContent(content: string): string {
 	const normalized = content.trim();
@@ -472,6 +479,7 @@ export class MemoryStore {
 	private readonly createId: (prefix: MemoryStoreIdPrefix) => string;
 	private readonly extractionStore: ExtractionStore;
 	private readonly managementStore: ManagementStore;
+	private readonly capsuleStore: CapsuleStore;
 	readonly scope: MemoryScope;
 	private closed = false;
 
@@ -487,6 +495,7 @@ export class MemoryStore {
 			this.initialize();
 			this.extractionStore = new ExtractionStore(this.db, { now: this.now, createId: this.createId });
 			this.managementStore = new ManagementStore(this.db, { now: this.now, createId: this.createId });
+			this.capsuleStore = new CapsuleStore(this.db, { now: this.now, createId: this.createId });
 		} catch (error) {
 			this.db.close();
 			this.closed = true;
@@ -2129,6 +2138,47 @@ export class MemoryStore {
 		this.withTransaction(() => {
 			this.db.prepare("DELETE FROM injections WHERE id = ?").run(id);
 		});
+	}
+
+	private requireProjectCapsules(): CapsuleStore {
+		if (this.scope !== "project") throw new Error("Only the project MemoryStore can manage Session Capsules");
+		return this.capsuleStore;
+	}
+
+	createCapsule(input: CreateCapsuleInput): SessionCapsule {
+		return this.requireProjectCapsules().createCapsule(input);
+	}
+
+	createFailedCapsule(input: CreateFailedCapsuleInput): SessionCapsule {
+		return this.requireProjectCapsules().createFailedCapsule(input);
+	}
+
+	getCapsule(id: string): SessionCapsule | undefined {
+		return this.requireProjectCapsules().getCapsule(id);
+	}
+
+	listCapsules(options: Parameters<CapsuleStore["listCapsules"]>[0] = {}): SessionCapsule[] {
+		return this.requireProjectCapsules().listCapsules(options);
+	}
+
+	listActiveCapsules(sessionId: string, branchId: string): SessionCapsule[] {
+		return this.requireProjectCapsules().listActiveCapsules(sessionId, branchId);
+	}
+
+	activateCapsule(id: string, actor: CapsuleAuditActor, summary: string): SessionCapsule {
+		return this.requireProjectCapsules().activateCapsule(id, actor, summary);
+	}
+
+	deactivateCapsule(id: string, actor: CapsuleAuditActor, summary: string): SessionCapsule {
+		return this.requireProjectCapsules().deactivateCapsule(id, actor, summary);
+	}
+
+	markCapsuleMemoryCoverageComplete(id: string, actor: CapsuleAuditActor, summary: string): SessionCapsule {
+		return this.requireProjectCapsules().markMemoryCoverageComplete(id, actor, summary);
+	}
+
+	listCapsuleActivationAudit(capsuleId?: string, limit?: number) {
+		return this.requireProjectCapsules().listActivationAudit(capsuleId, limit);
 	}
 
 	getSchemaVersion(): number {

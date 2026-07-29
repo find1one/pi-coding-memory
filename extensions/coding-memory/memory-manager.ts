@@ -206,6 +206,10 @@ const ADVANCED_HELP_MARKDOWN = `## 高级命令
 
 \`/memory auto on|off\` · \`/memory extract [current|recent <count>|all|range <start> <end>]\`
 
+\`/memory capsule <startEntryId> <endEntryId>\`
+
+\`/memory capsules [active|inactive|failed|all]\` · \`/memory capsule-show|capsule-deactivate <id>\`
+
 不带 \`--global\` 时，命令只操作当前项目。`;
 
 function escapeMarkdown(value: string): string {

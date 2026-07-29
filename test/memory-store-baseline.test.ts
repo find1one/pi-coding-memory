@@ -75,6 +75,27 @@ test("schema v7 extraction APIs share the MemoryStore database", (t) => {
 	assert.equal(store.getExtractionJob(claimed.job.id)?.extractionKey, claimed.job.extractionKey);
 });
 
+test("project MemoryStore delegates reversible Capsule persistence on the same database", (t) => {
+	const store = createTestMemoryStore();
+	t.after(() => store.close());
+	const created = store.createCapsule({
+		id: "cap-baseline", sessionId: "s1", branchId: "b1", mode: "range", reason: "normal",
+		sourceQuality: "raw", memoryCoverage: "complete", startEntryId: "e1", endEntryId: "e2",
+		startSequence: 0, endSequence: 1, content: "summary", contentFingerprint: "fingerprint",
+		pipelineVersion: "capsule-v1", inputEstimatedTokens: 10, outputEstimatedTokens: 2, requiresReview: false,
+		coverage: [{ entryId: "e1", sequence: 0 }, { entryId: "e2", sequence: 1 }],
+		sources: [{ kind: "direct-entry", entryId: "e1", sequence: 0 }],
+	});
+	assert.equal(store.getCapsule(created.id)?.status, "generated");
+	assert.equal(store.activateCapsule(created.id, "system", "activate").status, "active");
+	assert.deepEqual(store.listActiveCapsules("s1", "b1").map((item) => item.id), [created.id]);
+	assert.equal(store.deactivateCapsule(created.id, "user", "restore raw").status, "inactive");
+	assert.deepEqual(store.listCapsuleActivationAudit(created.id).map((item) => item.eventType), ["activated", "deactivated"]);
+	const global = createTestMemoryStore("global");
+	t.after(() => global.close());
+	assert.throws(() => global.listCapsules(), /project.*Capsule/iu);
+});
+
 test("accepting a project candidate creates active memory and closes the candidate", (t) => {
 	const store = createTestMemoryStore();
 	t.after(() => store.close());

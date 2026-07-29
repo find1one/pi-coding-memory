@@ -2,8 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtractionProgress } from "../extensions/coding-memory/domain/extraction-progress.ts";
 import type { ExtractionAttempt, ExtractionJob } from "../extensions/coding-memory/storage/extraction-store.ts";
+import type { SessionCapsule } from "../extensions/coding-memory/storage/capsule-store.ts";
 import { buildManagerRows, managerFooter, type MemoryWorkflowDiagnostics, visibleMemoryAssistantTranscript } from "../extensions/coding-memory/memory-manager-model.ts";
-import { extractionDiagnosticMarkdown, managerListMarkdown, memoryAssistantMarkdown } from "../extensions/coding-memory/memory-manager-markdown.ts";
+import {
+	capsuleDetailMarkdown,
+	capsuleListMarkdown,
+	capsuleRawRecoveryPreview,
+	extractionDiagnosticMarkdown,
+	managerListMarkdown,
+	memoryAssistantMarkdown,
+} from "../extensions/coding-memory/memory-manager-markdown.ts";
 
 const progress: ExtractionProgress = {
 	sessionId: "s1", branchId: "root", processedThroughEntryId: "e4", processedThroughSequence: 3,
@@ -63,4 +71,26 @@ test("manager exposes a bounded recoverable Memory Assistant chat page", () => {
 	const unavailable = memoryAssistantMarkdown({ transcript: [], available: false });
 	assert.match(unavailable, /没有可用模型/u);
 	assert.match(unavailable, /Esc.*列表式管理/u);
+});
+
+test("Capsule manager markdown exposes state, lineage, and reversible raw recovery", () => {
+	const capsule: SessionCapsule = {
+		id: "cap-1", sessionId: "s1", branchId: "b1", mode: "range", reason: "normal",
+		sourceQuality: "summary-derived", memoryCoverage: "complete", status: "active",
+		startEntryId: "e1", endEntryId: "e3", startSequence: 1, endSequence: 3,
+		content: "SAFE_SUMMARY", contentFingerprint: "fingerprint", pipelineVersion: "capsule-v1",
+		modelProvider: "test", modelId: "model", inputEstimatedTokens: 120, outputEstimatedTokens: 24,
+		requiresReview: false, createdAt: "2026-07-29T00:00:00.000Z",
+		coverage: [{ entryId: "e1", sequence: 1 }, { entryId: "e2", sequence: 2 }, { entryId: "e3", sequence: 3 }],
+		sources: [{ kind: "direct-entry", entryId: "e1", sequence: 1 }, { kind: "included-capsule", capsuleId: "old-cap" }],
+	};
+	const list = capsuleListMarkdown([capsule]);
+	assert.match(list, /cap\\-1.*active.*summary-derived/iu);
+	assert.doesNotMatch(list, /SAFE_SUMMARY/u);
+	const detail = capsuleDetailMarkdown(capsule);
+	assert.match(detail, /e1.*e3.*3.*120.*24/su);
+	assert.match(detail, /direct-entry.*e1.*included-capsule.*old\\-cap/su);
+	assert.match(detail, /停用.*恢复原始上下文/u);
+	const preview = capsuleRawRecoveryPreview(capsule);
+	assert.match(preview, /3 条.*e1.*e3.*不会删除/su);
 });

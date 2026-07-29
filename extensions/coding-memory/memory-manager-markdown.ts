@@ -7,6 +7,7 @@ import type {
 	MemoryScope,
 } from "./memory-store.ts";
 import { MEMORY_TOKEN_BUDGET_OPTIONS, type MemoryTokenBudget } from "./retrieval.ts";
+import type { SessionCapsule } from "./storage/capsule-store.ts";
 
 export function escapeMemoryMarkdown(value: string): string {
 	return value.replaceAll("\\", "\\\\").replace(/([`*_{}[\]()#+.!|>-])/g, "\\$1");
@@ -142,6 +143,52 @@ export function memoryAssistantMarkdown(input: {
 		if (entry.changeSetId) lines.push(`- ChangeSet: \`${escapeMemoryMarkdown(entry.changeSetId)}\` · ${entry.riskLevel === "strong" ? "强确认" : "普通确认"}`, "");
 	}
 	if (input.working) lines.push("_Memory Assistant 正在处理…_", "");
+	return lines.join("\n");
+}
+
+export function capsuleListMarkdown(capsules: readonly SessionCapsule[]): string {
+	const lines = ["# Session Capsules", "", "Capsule 只改变发送给模型的临时上下文；原始 Session 始终保留。", ""];
+	if (capsules.length === 0) return [...lines, "当前 Session 还没有 Capsule。"].join("\n");
+	for (const capsule of capsules.slice(0, 100)) {
+		const warning = capsule.memoryCoverage === "pending" ? " ⚠ memory-pending" : capsule.status === "failed" ? " ⚠ failed" : "";
+		lines.push(
+			`- \`${escapeMemoryMarkdown(capsule.id)}\` · ${capsule.status} · ${capsule.sourceQuality}${warning}`,
+			`  - ${escapeMemoryMarkdown(capsule.startEntryId)} → ${escapeMemoryMarkdown(capsule.endEntryId)} · ${capsule.coverage.length} Entries`,
+		);
+	}
+	return lines.join("\n");
+}
+
+export function capsuleRawRecoveryPreview(capsule: SessionCapsule): string {
+	return [
+		`停用 Capsule \`${escapeMemoryMarkdown(capsule.id)}\` 后，下次请求将恢复 ${capsule.coverage.length} 条原始 Entry。`,
+		`范围：\`${escapeMemoryMarkdown(capsule.startEntryId)}\` → \`${escapeMemoryMarkdown(capsule.endEntryId)}\`。`,
+		"此操作不会删除 Capsule 或任何原始 Session 内容，可以重新激活。",
+	].join("\n");
+}
+
+export function capsuleDetailMarkdown(capsule: SessionCapsule): string {
+	const lines = [
+		`# Capsule ${escapeMemoryMarkdown(capsule.id)}`,
+		"",
+		`- **状态：** ${capsule.status}`,
+		`- **模式：** ${capsule.mode} · ${capsule.reason}`,
+		`- **范围：** ${escapeMemoryMarkdown(capsule.startEntryId)} → ${escapeMemoryMarkdown(capsule.endEntryId)} · ${capsule.coverage.length} Entries`,
+		`- **来源质量：** ${capsule.sourceQuality}`,
+		`- **Memory coverage：** ${capsule.memoryCoverage}`,
+		`- **Token：** input ${capsule.inputEstimatedTokens} · output ${capsule.outputEstimatedTokens}`,
+		"",
+		"## Sources",
+		"",
+	];
+	for (const source of capsule.sources.slice(0, 100)) {
+		lines.push("entryId" in source
+			? `- ${source.kind} · \`${escapeMemoryMarkdown(source.entryId)}\` · sequence ${source.sequence}`
+			: `- ${source.kind} · \`${escapeMemoryMarkdown(source.capsuleId)}\``);
+	}
+	if (capsule.status === "active") {
+		lines.push("", "## 可恢复操作", "", "停用并恢复原始上下文", "", capsuleRawRecoveryPreview(capsule));
+	}
 	return lines.join("\n");
 }
 

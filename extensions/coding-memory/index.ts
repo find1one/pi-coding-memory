@@ -8,6 +8,10 @@ import {
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
+import { composeCapsuleContext } from "./capsule/context-composer.ts";
+import { extractCapsule, type CapsuleBundle, type CapsuleExtractionResult } from "./capsule/capsule-extractor.ts";
+import { CapsuleRunner } from "./capsule/capsule-runner.ts";
 import {
 	advanceExtractionProgress,
 	createExtractionProgress,
@@ -29,6 +33,7 @@ import {
 	promptExcerpt,
 } from "./format.ts";
 import { memoryHelpText, reviewAndCommitMemoryOperations, showMemoryManager } from "./memory-manager.ts";
+import { capsuleDetailMarkdown, capsuleListMarkdown, capsuleRawRecoveryPreview } from "./memory-manager-markdown.ts";
 import { ArtifactLineageService } from "./management/artifact-lineage.ts";
 import { createPiMemoryAssistant, type MemoryAssistant } from "./management/memory-assistant.ts";
 import { createMemoryToolRegistry } from "./management/memory-tools.ts";
@@ -53,6 +58,7 @@ import { tasksFromIntent } from "./workflow/workflow-controller.ts";
 
 const AUDIT_ENTRY_TYPE = "coding-memory-injection";
 const PIPELINE_VERSION = "memory-v2";
+const CAPSULE_PIPELINE_VERSION = "capsule-v1";
 
 export interface CodingMemoryRuntimeDependencies {
 	readonly createProjectStore?: (cwd: string) => MemoryStore;
@@ -66,6 +72,11 @@ export interface CodingMemoryRuntimeDependencies {
 	readonly createTaskId?: () => string;
 	readonly createMutationLock?: () => MemoryMutationLock;
 	readonly createMemoryAssistant?: (ctx: ExtensionCommandContext, registry: MemoryToolRegistry) => MemoryAssistant;
+	readonly extractCapsule?: (
+		ctx: ExtensionContext,
+		bundle: CapsuleBundle,
+		signal: AbortSignal,
+	) => Promise<CapsuleExtractionResult>;
 }
 
 interface RuntimeState {
@@ -73,6 +84,7 @@ interface RuntimeState {
 	readonly sessionId: string;
 	readonly piBranchId: string;
 	readonly runner: ExtractionRunner;
+	readonly capsuleRunner: CapsuleRunner;
 	readonly scheduler: MemoryTaskScheduler;
 	readonly mutationLock: MemoryMutationLock;
 	readonly coordinator: MemoryMutationCoordinator;
@@ -132,6 +144,9 @@ function helpText(): string {
 		"/memory keywords [--global] <id> <comma-separated-keywords>",
 		"/memory auto on|off",
 		"/memory extract [current|recent <count>|all|range <startEntryId> <endEntryId>]",
+		"/memory capsule <startEntryId> <endEntryId>",
+		"/memory capsules [active|inactive|failed|all]",
+		"/memory capsule-show|capsule-deactivate <capsuleId>",
 	].join("\n");
 }
 
@@ -205,6 +220,7 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 			const state = runtime;
 			if (!state || state.closed) return { taskId: task.id, status: "cancelled" };
 			if (task.type === "extraction") return state.runner.runScheduled(task, control);
+			if (task.type === "capsule") return state.capsuleRunner.runScheduled(task, control);
 			if (task.type === "skip") {
 				if (!task.confirmedByUser) return { taskId: task.id, status: "failed", code: "skip-not-confirmed" };
 				const branch = branchForState(state);
@@ -282,11 +298,24 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 					candidateTtlDays: store.getCandidateTtlDays(),
 					mutationLock,
 				});
+				const capsuleRunner = new CapsuleRunner({
+					store: projectStore,
+					getBranch: () => branchForState(state),
+					getProgress: () => progressFor(state, branchForState(state)),
+					extract: (bundle, signal) => {
+						const timed = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
+						return dependencies.extractCapsule
+							? dependencies.extractCapsule(state.ctx, bundle, timed)
+							: extractCapsule(state.ctx, bundle, timed);
+					},
+					pipelineVersion: CAPSULE_PIPELINE_VERSION,
+					mutationLock,
+				});
 				const scheduler = new MemoryTaskScheduler(executeTask);
 				state = {
 					store, sessionId: ctx.sessionManager.getSessionId(),
 					piBranchId: "root",
-					runner, scheduler, mutationLock, coordinator, ctx,
+					runner, capsuleRunner, scheduler, mutationLock, coordinator, ctx,
 					gitBranch: await currentGitBranch(ctx.cwd), accepting: true, closed: false,
 				};
 				runtime = state;
@@ -304,6 +333,25 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 		const enqueueTasks = async (state: RuntimeState, tasks: readonly MemoryTask[]): Promise<readonly ScheduledTaskResult[]> => {
 			if (!state.accepting) throw new Error("Memory workflow is shutting down");
 			return Promise.all(tasks.map((task) => state.scheduler.enqueue(task)));
+		};
+
+		const requestCapsule = async (
+			state: RuntimeState,
+			ctx: ExtensionContext,
+			startEntryId: string,
+			endEntryId: string,
+			reason: "agent" | "context-pressure" | "manual",
+		): Promise<readonly ScheduledTaskResult[]> => {
+			state.ctx = ctx;
+			const branch = branchForState(state);
+			const progress = progressFor(state, branch);
+			const intent = deriveTriggerIntent({
+				event: { type: "capsule-request", startEntryId, endEntryId, reason },
+				progress,
+				turns: collectCompletedUserTurns(branch),
+			});
+			if (!intent) return [];
+			return enqueueTasks(state, tasksFromIntent({ intent, branch, progress, factory: { createId: createTaskId } }).tasks);
 		};
 
 		const runManualExtraction = async (state: RuntimeState, ctx: ExtensionCommandContext, scope: ManualExtractionScope): Promise<void> => {
@@ -397,6 +445,39 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 				}
 				switch (action) {
 					case "extract": await runManualExtraction(state, ctx, parseManualScope(actionPart.rest)); return;
+					case "capsule": {
+						const start = takeToken(actionPart.rest);
+						const end = takeToken(start.rest);
+						if (!start.token || !end.token || end.rest) throw new Error("Usage: /memory capsule <startEntryId> <endEntryId>");
+						const results = await requestCapsule(state, ctx, start.token, end.token, "manual");
+						const failed = results.find((result) => result.status !== "completed");
+						ctx.ui.notify(failed ? `Capsule 未生成：${failed.code ?? failed.status}` : "Capsule 已生成并激活", failed ? "warning" : "info");
+						return;
+					}
+					case "capsules": {
+						const status = actionPart.rest.trim() || "all";
+						if (!(["active", "inactive", "failed", "all"] as const).includes(status as never)) {
+							throw new Error("Usage: /memory capsules [active|inactive|failed|all]");
+						}
+						ctx.ui.notify(capsuleListMarkdown(state.store.project.listCapsules(status === "all" ? {} : { status: status as "active" | "inactive" | "failed" })), "info");
+						return;
+					}
+					case "capsule-show": {
+						const capsule = state.store.project.getCapsule(actionPart.rest.trim());
+						if (!capsule) throw new Error(`Capsule not found: ${actionPart.rest.trim() || "(missing)"}`);
+						ctx.ui.notify(capsuleDetailMarkdown(capsule), "info");
+						return;
+					}
+					case "capsule-deactivate": {
+						const id = actionPart.rest.trim();
+						const capsule = state.store.project.getCapsule(id);
+						if (!capsule) throw new Error(`Capsule not found: ${id || "(missing)"}`);
+						if (capsule.status !== "active") throw new Error(`Capsule is not active: ${id}`);
+						if (!ctx.hasUI || !await ctx.ui.confirm("停用 Capsule 并恢复原始上下文？", capsuleRawRecoveryPreview(capsule))) return;
+						await state.mutationLock.runExclusive(() => state.store.project.deactivateCapsule(id, "user", "Restore raw Session context"));
+						ctx.ui.notify(`Capsule ${id} 已停用；下次请求恢复原始上下文`, "info");
+						return;
+					}
 					case "auto": {
 						const value = actionPart.rest.trim();
 						if (!value) ctx.ui.notify(`五回合自动整理当前为：${state.store.isAutoExtractEnabled() ? "开启" : "关闭"}`, "info");
@@ -489,9 +570,44 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 		pi.registerEntryRenderer<InjectionAuditEntryData>(AUDIT_ENTRY_TYPE, (entry, { expanded }, theme) => new Text(
 			theme.fg("muted", entry.data ? formatAuditEntry(entry.data, expanded) : "Invalid memory injection audit"), 0, 0,
 		));
+		pi.registerTool({
+			name: "memory_capsule",
+			label: "Memory Capsule",
+			description: "Compress a safe processed range of the current Session without changing raw history.",
+			promptSnippet: "Create a reversible Session Capsule for a completed range.",
+			parameters: Type.Object({
+				startEntryId: Type.String({ minLength: 1, maxLength: 200 }),
+				endEntryId: Type.String({ minLength: 1, maxLength: 200 }),
+			}, { additionalProperties: false }),
+			executionMode: "sequential",
+			execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
+				const state = requireRuntime();
+				const results = await requestCapsule(state, ctx, params.startEntryId, params.endEntryId, "agent");
+				const result = results.at(-1) ?? { taskId: "none", status: "failed" as const, code: "no-task" };
+				return {
+					content: [{ type: "text", text: JSON.stringify({ status: result.status, code: result.code, taskId: result.taskId }) }],
+					details: { results },
+					isError: result.status !== "completed",
+				};
+			},
+		});
 		pi.registerCommand("memory", { description: "Open the interactive project/global memory manager", handler: runCommand });
 		pi.on("session_start", async (_event, ctx) => initialize(ctx));
 		pi.on("session_shutdown", async () => closeRuntime());
+		pi.on("session_before_compact", async (_event, ctx) => {
+			const state = runtime;
+			if (!state?.accepting) return;
+			try {
+				const branch = branchForState(state);
+				const progress = progressFor(state, branch);
+				if (progress.processedThroughSequence < 0 || !progress.processedThroughEntryId) return;
+				const firstTurn = collectCompletedUserTurns(branch)[0];
+				if (!firstTurn || firstTurn.startSequence > progress.processedThroughSequence) return;
+				await requestCapsule(state, ctx, firstTurn.startEntryId, progress.processedThroughEntryId, "context-pressure");
+			} catch (error) {
+				if (ctx.hasUI) ctx.ui.notify(`Context-pressure Capsule unavailable: ${error instanceof Error ? error.message : String(error)}`, "warning");
+			}
+		});
 
 		pi.on("before_agent_start", async (event, ctx) => {
 			const state = runtime;
@@ -505,7 +621,9 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 				state.selection = selection.items.length > 0 ? selection : undefined;
 				state.promptExcerpt = state.selection ? promptExcerpt(event.prompt) : undefined;
 			} catch (error) {
-				state.selection = undefined; state.promptExcerpt = undefined; throw error;
+				state.selection = undefined;
+				state.promptExcerpt = undefined;
+				if (ctx.hasUI) ctx.ui.notify(`Memory retrieval unavailable: ${error instanceof Error ? error.message : String(error)}`, "warning");
 			}
 		});
 
@@ -528,7 +646,19 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 
 		pi.on("context", async (event, ctx) => {
 			const state = runtime;
-			if (!state?.selection || state.promptExcerpt === undefined) return;
+			if (!state) return;
+			let messages: readonly AgentMessage[] = event.messages;
+			try {
+				const branch = branchForState(state);
+				const activeCapsules = state.store.project.listActiveCapsules(branch.sessionId, branch.branchId);
+				if (activeCapsules.length > 0) messages = composeCapsuleContext({ branch, messages, activeCapsules });
+			} catch (error) {
+				if (ctx.hasUI) ctx.ui.notify(`Capsule context unavailable; using raw Session: ${error instanceof Error ? error.message : String(error)}`, "warning");
+				messages = event.messages;
+			}
+			if (!state.selection || state.promptExcerpt === undefined) {
+				return messages === event.messages ? undefined : { messages: [...messages] };
+			}
 			const selection = state.selection;
 			let injectionId: string | undefined;
 			try {
@@ -540,7 +670,7 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 				});
 				pi.appendEntry(AUDIT_ENTRY_TYPE, createAuditEntryData(injectionId, selection));
 				const memoryMessage: AgentMessage = { role: "custom", customType: "coding-memory-context", content: formatInjectedContext(selection), display: false, details: { injectionId }, timestamp: Date.now() };
-				return { messages: [...event.messages, memoryMessage] };
+				return { messages: [...messages, memoryMessage] };
 			} catch (error) {
 				if (injectionId) try { state.store.deleteInjectionAudit(injectionId); } catch { /* Preserve original error. */ }
 				ctx.ui.notify(`Memory injection cancelled: ${error instanceof Error ? error.message : String(error)}`, "error");
