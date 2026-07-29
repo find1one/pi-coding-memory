@@ -1,0 +1,153 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { createCodingMemoryExtension } from "../extensions/coding-memory/index.ts";
+import { createTestMemoryStore } from "./helpers.ts";
+
+function assistant(id: string, parentId: string, text: string): SessionEntry {
+	return {
+		type: "message", id, parentId, timestamp: "2026-07-29T00:00:00.000Z",
+		message: { role: "assistant", content: [{ type: "text", text }], api: "test", provider: "test", model: "test", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 1 },
+	} as SessionEntry;
+}
+
+function harness(options: { selections?: string[]; confirmations?: boolean[] } = {}) {
+	const handlers = new Map<string, (...args: any[]) => any>();
+	const commands = new Map<string, (args: string, ctx: any) => Promise<void>>();
+	const entries: SessionEntry[] = [];
+	const notifications: string[] = [];
+	const context = {
+		cwd: "/workspace/example", hasUI: true, mode: "tui", model: { provider: "test", id: "test" },
+		modelRegistry: {}, isProjectTrusted: () => true,
+		sessionManager: {
+			getSessionId: () => "s1", getLeafId: () => entries.at(-1)?.id ?? null,
+			getBranch: () => [...entries], getEntries: () => [...entries],
+		},
+		ui: {
+			notify: (message: string) => { notifications.push(message); },
+			select: async () => options.selections?.shift(), confirm: async () => options.confirmations?.shift() ?? false,
+		},
+	};
+	const pi = {
+		on: (event: string, handler: (...args: any[]) => any) => { handlers.set(event, handler); },
+		registerCommand: (name: string, options: { handler: (args: string, ctx: any) => Promise<void> }) => commands.set(name, options.handler),
+		registerEntryRenderer: () => {}, appendEntry: () => {},
+		exec: async () => ({ code: 0, stdout: "main\n", stderr: "" }),
+	};
+	return { handlers, commands, entries, notifications, context, pi };
+}
+
+test("lifecycle uses one five-turn Extraction pipeline and registers no Sidecar handlers", async (t) => {
+	const project = createTestMemoryStore();
+	let llmCalls = 0;
+	const app = harness();
+	createCodingMemoryExtension({
+		createProjectStore: () => project,
+		createGlobalStore: () => undefined,
+		extract: async () => { llmCalls += 1; return { proposals: [], rejects: [] }; },
+		now: () => new Date("2026-07-29T00:00:00.000Z"),
+		createTaskId: (() => { let id = 0; return () => `task-${++id}`; })(),
+	})(app.pi as never);
+	t.after(async () => {
+		await app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context);
+	});
+	assert.equal(app.handlers.has("message_end"), false);
+	assert.equal(app.handlers.has("agent_end"), false);
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	const promptResult = await app.handlers.get("before_agent_start")?.({
+		type: "before_agent_start", prompt: "hello", systemPrompt: "base", systemPromptOptions: {},
+	}, app.context);
+	assert.equal(promptResult, undefined);
+	for (let turn = 1; turn <= 5; turn += 1) {
+		const parentId = app.entries.at(-1)?.id ?? null;
+		app.entries.push({ type: "message", id: `u${turn}`, parentId, timestamp: "2026-07-29T00:00:00.000Z", message: { role: "user", content: `request ${turn}`, timestamp: 1 } });
+		app.entries.push(assistant(`a${turn}`, `u${turn}`, turn === 5 ? "<pi-memory-candidates>literal</pi-memory-candidates>" : `answer ${turn}`));
+		await app.handlers.get("agent_settled")?.({ type: "agent_settled" }, app.context);
+		assert.equal(llmCalls, turn < 5 ? 0 : 1);
+	}
+	await app.handlers.get("agent_settled")?.({ type: "agent_settled" }, app.context);
+	assert.equal(llmCalls, 1);
+	assert.equal(project.getExtractionProgress("s1", "root")?.processedThroughSequence, 9);
+});
+
+test("manual current extraction uses manual-review Policy and creates only Candidates", async (t) => {
+	const project = createTestMemoryStore();
+	const app = harness();
+	createCodingMemoryExtension({
+		createProjectStore: () => project,
+		createGlobalStore: () => undefined,
+		extract: async () => ({ proposals: [{
+			action: "create", type: "technical_constraint", scope: "project", content: "Use npm",
+			evidenceEntryIds: ["u1"], confidence: 0.99, rationale: "explicit",
+		}], rejects: [] }),
+	})(app.pi as never);
+	t.after(async () => app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context));
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	app.entries.push({ type: "message", id: "u1", parentId: null, timestamp: "2026-07-29T00:00:00.000Z", message: { role: "user", content: "Use npm", timestamp: 1 } });
+	app.entries.push(assistant("a1", "u1", "Okay"));
+	await app.commands.get("memory")?.("extract current", app.context);
+	assert.equal(project.listMemories().length, 0);
+	assert.equal(project.listPendingCandidates().length, 1);
+	assert.equal(project.getExtractionProgress("s1", "root")?.processedThroughSequence, 1);
+});
+
+test("selected range can explicitly Skip a preceding gap without storing its content", async (t) => {
+	const project = createTestMemoryStore();
+	let calls = 0;
+	const app = harness({ selections: ["Skip gap 并继续"], confirmations: [true] });
+	createCodingMemoryExtension({
+		createProjectStore: () => project,
+		createGlobalStore: () => undefined,
+		extract: async () => { calls += 1; return { proposals: [], rejects: [] }; },
+	})(app.pi as never);
+	t.after(async () => app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context));
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	for (let turn = 1; turn <= 3; turn += 1) {
+		const parentId = app.entries.at(-1)?.id ?? null;
+		app.entries.push({ type: "message", id: `u${turn}`, parentId, timestamp: "2026-07-29T00:00:00.000Z", message: { role: "user", content: `private gap body ${turn}`, timestamp: 1 } });
+		app.entries.push(assistant(`a${turn}`, `u${turn}`, `answer ${turn}`));
+	}
+	await app.commands.get("memory")?.("extract range u3 a3", app.context);
+	assert.equal(calls, 1);
+	assert.equal(project.getExtractionProgress("s1", "root")?.processedThroughSequence, 5);
+	const jobs = project.listRecentExtractionJobs();
+	assert.deepEqual(new Set(jobs.map((job) => job.pipelineVersion)), new Set(["memory-skip-v1", "memory-v2"]));
+	const skip = jobs.find((job) => job.pipelineVersion === "memory-skip-v1")!;
+	assert.deepEqual(project.listExtractionAttempts(skip.id), []);
+	assert.equal(JSON.stringify(project.listExtractionOperations(skip.id)).includes("private gap body"), false);
+});
+
+test("shutdown aborts an in-flight lifecycle Extraction and closes the Store once", async () => {
+	const project = createTestMemoryStore();
+	let closeCount = 0;
+	const originalClose = project.close.bind(project);
+	project.close = (() => { closeCount += 1; originalClose(); }) as typeof project.close;
+	let started!: () => void;
+	const startedPromise = new Promise<void>((resolve) => { started = resolve; });
+	let aborted = false;
+	const app = harness();
+	createCodingMemoryExtension({
+		createProjectStore: () => project,
+		createGlobalStore: () => undefined,
+		extract: async (_ctx, _bundle, signal) => {
+			started();
+			await new Promise<void>((_resolve, reject) => signal.addEventListener("abort", () => {
+				aborted = true;
+				reject(signal.reason);
+			}, { once: true }));
+			return { proposals: [], rejects: [] };
+		},
+	})(app.pi as never);
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	for (let turn = 1; turn <= 5; turn += 1) {
+		const parentId = app.entries.at(-1)?.id ?? null;
+		app.entries.push({ type: "message", id: `u${turn}`, parentId, timestamp: "2026-07-29T00:00:00.000Z", message: { role: "user", content: `request ${turn}`, timestamp: 1 } });
+		app.entries.push(assistant(`a${turn}`, `u${turn}`, `answer ${turn}`));
+	}
+	const settled = app.handlers.get("agent_settled")?.({ type: "agent_settled" }, app.context);
+	await startedPromise;
+	await app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context);
+	await settled;
+	assert.equal(aborted, true);
+	assert.equal(closeCount, 1);
+});
