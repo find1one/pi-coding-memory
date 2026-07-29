@@ -7,6 +7,7 @@ import type {
 	FtsMatch,
 	InjectionAuditInput,
 	MemoryCandidate,
+	ExtractionArtifactEffect,
 	MemoryRecord,
 	MemoryScope,
 	MemoryStatus,
@@ -430,12 +431,26 @@ export class ScopedMemoryStore {
 		return this.project.listExtractionAttempts(jobId);
 	}
 
+	interruptIncompleteExtractionJob(id: string, redactedMessage: string) {
+		return this.project.interruptIncompleteExtractionJob(id, redactedMessage);
+	}
+
 	getExtractionProgress(sessionId: string, branchId: string) {
 		return this.project.getExtractionProgress(sessionId, branchId);
 	}
 
 	putExtractionProgress(progress: ExtractionProgress) {
 		return this.project.putExtractionProgress(progress);
+	}
+
+	commitExtractionResult(input: {
+		jobId: string;
+		progress: ExtractionProgress;
+		operations: readonly ExtractionOperationCommit[];
+		effects: readonly ExtractionArtifactEffect[];
+		beforeCommitStep?: (step: "operations" | "effects" | "progress" | "job") => void;
+	}) {
+		return this.project.commitExtractionResult(input);
 	}
 
 	commitExtractionJob(input: {

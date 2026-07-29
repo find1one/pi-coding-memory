@@ -354,6 +354,24 @@ export class ExtractionStore {
 		return rows.map((row) => this.attemptFromRow(row));
 	}
 
+	interruptIncompleteJob(id: string, redactedMessage: string): ExtractionJob {
+		return this.transaction(() => {
+			const job = this.getJob(id);
+			if (!job || job.status !== "running") throw new Error(`Running Extraction Job not found: ${id}`);
+			const timestamp = this.now().toISOString();
+			this.db.prepare(`
+				UPDATE extraction_attempts SET status = 'interrupted', error_category = 'process-interrupted',
+					error_message = ?, completed_at = ?
+				WHERE job_id = ? AND status IN ('running', 'llm-succeeded')
+			`).run(required(redactedMessage, "Redacted error"), timestamp, id);
+			this.db.prepare(`
+				UPDATE extraction_jobs SET status = 'failed', error_category = 'process-interrupted',
+					error_message = ?, updated_at = ? WHERE id = ? AND status = 'running'
+			`).run(redactedMessage, timestamp, id);
+			return this.getJob(id)!;
+		});
+	}
+
 	getProgress(sessionId: string, branchId: string): ExtractionProgress | undefined {
 		const row = this.db.prepare(`
 			SELECT session_id, branch_id, processed_through_entry_id, processed_through_sequence,

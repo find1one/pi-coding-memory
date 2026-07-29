@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_TOKEN_BUDGET, isMemoryTokenBudget, type MemoryTokenBudget } from "./retrieval.ts";
+import { candidateFingerprint, reinforceCandidateFingerprint } from "./candidate-consolidator.ts";
 import {
 	ExtractionStore,
 	type ExtractionJobIdentity,
@@ -10,6 +11,7 @@ import {
 } from "./storage/extraction-store.ts";
 import { LATEST_MEMORY_SCHEMA_VERSION, migrateToVersionEight, migrateToVersionSeven } from "./storage/migrations.ts";
 import type { ExtractionProgress } from "./domain/extraction-progress.ts";
+import type { ProposedMemoryOperation } from "./extraction/memory-extractor.ts";
 
 export const MEMORY_TYPES = [
 	"general",
@@ -149,6 +151,34 @@ export interface AddMemoryEvidenceOccurrenceInput {
 	sourceSessionId: string;
 	sourceEntryId: string;
 }
+
+type CreateMemoryOperation = Extract<ProposedMemoryOperation, { action: "create" }>;
+type ReinforceMemoryOperation = Extract<ProposedMemoryOperation, { action: "reinforce" }>;
+type MutableMemoryOperation = Exclude<ProposedMemoryOperation, { action: "ignore" }>;
+
+export type ExtractionArtifactEffect =
+	| {
+		readonly kind: "active-create";
+		readonly artifactId: string;
+		readonly operation: CreateMemoryOperation;
+		readonly sourceSessionId: string;
+		readonly sourceEntryId: string;
+	}
+	| {
+		readonly kind: "evidence-add";
+		readonly artifactId: string;
+		readonly operation: ReinforceMemoryOperation;
+		readonly sourceSessionId: string;
+	}
+	| {
+		readonly kind: "candidate-add";
+		readonly artifactId: string;
+		readonly operation: MutableMemoryOperation;
+		readonly preview: { readonly type: MemoryType; readonly scope: MemoryScope; readonly content: string };
+		readonly sourceSessionId: string;
+		readonly expiresAt: string;
+		readonly evidence: readonly { readonly entryId: string; readonly excerpt: string }[];
+	};
 
 export interface MemoryRecoveryOperation {
 	id: string;
@@ -727,10 +757,10 @@ export class MemoryStore {
 		}
 	}
 
-	private insertMemory(input: AddMemoryInput): MemoryRecord {
+	private insertMemory(input: AddMemoryInput, id = this.createId("mem")): MemoryRecord {
 		const timestamp = this.now().toISOString();
 		const record: MemoryRecord = {
-			id: this.createId("mem"),
+			id,
 			type: input.type,
 			content: normalizeContent(input.content),
 			status: "active",
@@ -1741,12 +1771,142 @@ export class MemoryStore {
 		return this.extractionStore.listAttempts(jobId);
 	}
 
+	interruptIncompleteExtractionJob(id: string, redactedMessage: string) {
+		return this.extractionStore.interruptIncompleteJob(id, redactedMessage);
+	}
+
 	getExtractionProgress(sessionId: string, branchId: string) {
 		return this.extractionStore.getProgress(sessionId, branchId);
 	}
 
 	putExtractionProgress(progress: ExtractionProgress) {
 		return this.extractionStore.putProgress(progress);
+	}
+
+	private candidateFingerprint(effect: Extract<ExtractionArtifactEffect, { kind: "candidate-add" }>): string {
+		return effect.operation.action === "reinforce"
+			? reinforceCandidateFingerprint(effect.preview.scope, effect.operation.targetMemoryId)
+			: candidateFingerprint(effect.preview.scope, effect.preview.type, effect.preview.content);
+	}
+
+	private insertExtractionCandidate(
+		jobId: string,
+		effect: Extract<ExtractionArtifactEffect, { kind: "candidate-add" }>,
+	): void {
+		if (effect.evidence.length === 0) throw new Error("Extraction Candidate requires evidence");
+		if (effect.operation.action === "reinforce" && effect.preview.scope === this.scope) {
+			const target = this.getMemory(effect.operation.targetMemoryId);
+			if (!target || target.status !== "active") {
+				throw new Error(`Reinforce Candidate requires an active target: ${effect.operation.targetMemoryId}`);
+			}
+			if (target.type !== effect.preview.type || target.content !== effect.preview.content.trim()) {
+				throw new Error("Reinforce Candidate preview must match its active target");
+			}
+		}
+		const timestamp = this.now().toISOString();
+		const firstEvidence = effect.evidence[0];
+		const confidence = effect.operation.action === "create" ? effect.operation.confidence : 1;
+		const rationale = effect.operation.rationale;
+		const targetMemoryId = "targetMemoryId" in effect.operation ? effect.operation.targetMemoryId : null;
+		const fingerprint = this.candidateFingerprint(effect);
+		const existing = this.findPendingCandidateByFingerprint(fingerprint);
+		const candidateId = existing?.id ?? effect.artifactId;
+		if (existing && candidateId !== effect.artifactId) {
+			throw new Error(`Candidate artifact does not match existing fingerprint: ${effect.artifactId}`);
+		}
+		if (existing) {
+			this.db.prepare(`
+				UPDATE memory_candidates SET extraction_run_id = NULL, extraction_job_id = ?, confidence = ?,
+					rationale = ?, source_session_id = ?, source_entry_id = ?, source_excerpt = ?,
+					updated_at = ?, expires_at = ?, generation_mode = 'manual' WHERE id = ?
+			`).run(
+				jobId, confidence, rationale, effect.sourceSessionId.trim(), firstEvidence.entryId.trim(),
+				firstEvidence.excerpt.trim(), timestamp, effect.expiresAt, candidateId,
+			);
+		} else this.db.prepare(`
+			INSERT INTO memory_candidates (
+				id, extraction_run_id, extraction_job_id, proposed_type, proposed_scope, proposed_action,
+				target_memory_id, content, normalized_fingerprint, confidence, rationale, source_session_id,
+				source_entry_id, source_excerpt, related_memory_id, similarity, status, created_at, updated_at,
+				expires_at, generation_mode, source_response_timestamp, source_response_fingerprint
+			) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'pending', ?, ?, ?, 'manual', NULL, NULL)
+		`).run(
+			candidateId,
+			jobId,
+			effect.preview.type,
+			effect.preview.scope,
+			effect.operation.action,
+			targetMemoryId,
+			normalizeContent(effect.preview.content),
+			fingerprint,
+			confidence,
+			rationale,
+			effect.sourceSessionId.trim(),
+			firstEvidence.entryId.trim(),
+			firstEvidence.excerpt.trim(),
+			timestamp,
+			timestamp,
+			effect.expiresAt,
+		);
+		const insertOccurrence = this.db.prepare(`
+			INSERT INTO memory_candidate_occurrences (
+				id, candidate_id, extraction_run_id, extraction_job_id, source_session_id, source_entry_id,
+				source_excerpt, source_response_timestamp, source_response_fingerprint, created_at, expires_at
+			) VALUES (?, ?, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?)
+		`);
+		for (const evidence of effect.evidence) {
+			insertOccurrence.run(
+				this.createId("occ"), candidateId, jobId, effect.sourceSessionId.trim(),
+				evidence.entryId.trim(), evidence.excerpt.trim(), timestamp, effect.expiresAt,
+			);
+		}
+	}
+
+	private applyExtractionEffects(jobId: string, effects: readonly ExtractionArtifactEffect[]): void {
+		for (const effect of effects) {
+			if (effect.kind === "active-create") {
+				if (effect.operation.scope !== "project" || this.scope !== "project") {
+					throw new Error("Automatic Active creation is restricted to project scope");
+				}
+				this.insertMemory({
+					type: effect.operation.type,
+					content: effect.operation.content,
+					source: { sessionId: effect.sourceSessionId, entryId: effect.sourceEntryId },
+				}, effect.artifactId);
+				continue;
+			}
+			if (effect.kind === "evidence-add") {
+				if (effect.operation.targetMemoryId !== effect.artifactId) {
+					throw new Error("Evidence artifact does not match the reinforce target");
+				}
+				for (const sourceEntryId of effect.operation.evidenceEntryIds) {
+					this.insertMemoryEvidenceOccurrence({
+						memoryId: effect.artifactId,
+						extractionJobId: jobId,
+						sourceSessionId: effect.sourceSessionId,
+						sourceEntryId,
+					});
+				}
+				continue;
+			}
+			this.insertExtractionCandidate(jobId, effect);
+		}
+	}
+
+	commitExtractionResult(input: {
+		jobId: string;
+		progress: ExtractionProgress;
+		operations: readonly ExtractionOperationCommit[];
+		effects: readonly ExtractionArtifactEffect[];
+		beforeCommitStep?: (step: "operations" | "effects" | "progress" | "job") => void;
+	}) {
+		return this.extractionStore.commitJob({
+			jobId: input.jobId,
+			progress: input.progress,
+			operations: input.operations,
+			applyEffects: () => this.applyExtractionEffects(input.jobId, input.effects),
+			beforeCommitStep: input.beforeCommitStep,
+		});
 	}
 
 	commitExtractionJob(input: {
