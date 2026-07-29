@@ -7,6 +7,7 @@ import type {
 import type { ExtractionProgress } from "./domain/extraction-progress.ts";
 import type { ExtractionAttempt, ExtractionJob } from "./storage/extraction-store.ts";
 import type { MemoryListItem } from "./scoped-memory-store.ts";
+import type { MemoryAssistantTranscriptEntry } from "./management/memory-assistant.ts";
 
 export type MemoryFilter = "all" | "pending" | "project" | "global" | "pinned" | "disabled" | "superseded" | "session";
 
@@ -144,8 +145,16 @@ export function extractionJobLabel(job: ExtractionJob): string {
 
 export function managerFooter(width: number): string[] {
 	if (width >= 96) {
-		return ["↑↓ 选择 · Enter 查看 · A 添加/审核 · / 搜索 · F 筛选 · T 自动整理 · B 预算 · ? 帮助 · Esc 关闭"];
+		return ["↑↓ 选择 · Enter 查看 · C 对话 · A 添加/审核 · / 搜索 · F 筛选 · T 自动整理 · B 预算 · ? 帮助 · Esc 关闭"];
 	}
-	if (width >= 64) return ["↑↓/Enter 导航 · A 添加/审核 · F 筛选", "T 自动整理 · B 预算 · ? 帮助 · Esc 关闭"];
-	return ["↑↓ 选择 · Enter 打开 · Esc 返回", "B 预算 · ? 使用帮助"];
+	if (width >= 64) return ["↑↓/Enter 导航 · C 对话 · A 添加/审核 · F 筛选", "T 自动整理 · B 预算 · ? 帮助 · Esc 关闭"];
+	return ["↑↓ 选择 · Enter 打开 · C 对话", "Esc 返回 · B 预算 · ? 帮助"];
+}
+
+export function visibleMemoryAssistantTranscript(
+	entries: readonly MemoryAssistantTranscriptEntry[],
+	limit = 12,
+): readonly MemoryAssistantTranscriptEntry[] {
+	if (!Number.isInteger(limit) || limit <= 0) throw new TypeError("Transcript limit must be a positive integer");
+	return entries.slice(-limit);
 }

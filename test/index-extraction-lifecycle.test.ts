@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { createCodingMemoryExtension } from "../extensions/coding-memory/index.ts";
+import { MemoryAssistant } from "../extensions/coding-memory/management/memory-assistant.ts";
 import { createTestMemoryStore } from "./helpers.ts";
 
 function assistant(id: string, parentId: string, text: string): SessionEntry {
@@ -11,7 +12,13 @@ function assistant(id: string, parentId: string, text: string): SessionEntry {
 	} as SessionEntry;
 }
 
-function harness(options: { selections?: string[]; confirmations?: boolean[]; strongConfirmations?: boolean[] } = {}) {
+function harness(options: {
+	selections?: string[];
+	confirmations?: boolean[];
+	strongConfirmations?: boolean[];
+	customInputs?: string[][];
+	editorInputs?: string[];
+} = {}) {
 	const handlers = new Map<string, (...args: any[]) => any>();
 	const commands = new Map<string, (args: string, ctx: any) => Promise<void>>();
 	const entries: SessionEntry[] = [];
@@ -27,6 +34,21 @@ function harness(options: { selections?: string[]; confirmations?: boolean[]; st
 			notify: (message: string) => { notifications.push(message); },
 			select: async () => options.selections?.shift(), confirm: async () => options.confirmations?.shift() ?? false,
 			input: async (_title: string, placeholder: string) => options.strongConfirmations?.shift() === false ? "cancel" : placeholder,
+			editor: async () => options.editorInputs?.shift(),
+			setWorkingMessage: () => {}, setWorkingVisible: () => {},
+			custom: async (factory: (...args: any[]) => any) => {
+				let settled = false;
+				let result: unknown;
+				const component = await factory(
+					{ requestRender: () => {} },
+					{ fg: (_color: string, text: string) => text },
+					{ matches: () => false },
+					(value: unknown) => { settled = true; result = value; },
+				);
+				for (const input of options.customInputs?.shift() ?? []) component.handleInput(input);
+				if (!settled) throw new Error("Test custom UI did not resolve");
+				return result;
+			},
 		},
 	};
 	const pi = {
@@ -37,6 +59,135 @@ function harness(options: { selections?: string[]; confirmations?: boolean[]; st
 	};
 	return { handlers, commands, entries, notifications, context, pi };
 }
+
+test("Memory Assistant chat leaves the main Session, cursor, and Extraction untouched and resets on reopen", async (t) => {
+	const project = createTestMemoryStore();
+	const app = harness({
+		customInputs: [["c", "\n"], ["\x1b", "\x1b"], ["c", "\n"], ["\x1b", "\x1b"]],
+		editorInputs: ["找出认证相关记忆", "再次查询"],
+	});
+	app.entries.push({
+		type: "message", id: "u1", parentId: null, timestamp: "2026-07-29T00:00:00.000Z",
+		message: { role: "user", content: "main request", timestamp: 1 },
+	});
+	app.entries.push(assistant("a1", "u1", "main answer"));
+	const assistants: MemoryAssistant[] = [];
+	const firstInvocationMessageCounts: number[] = [];
+	let extractionCalls = 0;
+	createCodingMemoryExtension({
+		createProjectStore: () => project,
+		createGlobalStore: () => undefined,
+		extract: async () => { extractionCalls += 1; return { proposals: [], rejects: [] }; },
+		createMemoryAssistant: (_ctx, registry) => {
+			const instance = new MemoryAssistant({
+				registry,
+				invoke: async (context) => {
+					firstInvocationMessageCounts.push(context.messages.length);
+					return {
+						role: "assistant", content: [{ type: "text", text: "只读结果" }],
+						api: "openai-responses", provider: "openai", model: "test", stopReason: "stop",
+						usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+						timestamp: 1,
+					};
+				},
+			});
+			assistants.push(instance);
+			return instance;
+		},
+	})(app.pi as never);
+	t.after(async () => app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context));
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	const beforeIds = app.entries.map((entry) => entry.id);
+	const beforeProgress = project.getExtractionProgress("s1", "root");
+
+	await app.commands.get("memory")?.("", app.context);
+	await app.commands.get("memory")?.("", app.context);
+
+	assert.deepEqual(app.entries.map((entry) => entry.id), beforeIds);
+	assert.deepEqual(project.getExtractionProgress("s1", "root"), beforeProgress);
+	assert.equal(project.listRecentExtractionJobs().length, 0);
+	assert.equal(project.listMemoryChangeSets().length, 0);
+	assert.equal(extractionCalls, 0);
+	assert.equal(assistants.length, 2);
+	assert.deepEqual(firstInvocationMessageCounts, [1, 1]);
+	assert.deepEqual(assistants[0].getTranscript(), []);
+	assert.deepEqual(assistants[1].getTranscript(), []);
+	await assert.rejects(assistants[0].send("disposed"), /disposed/iu);
+});
+
+test("session shutdown aborts an in-flight Memory Assistant before closing its Store", async () => {
+	const project = createTestMemoryStore();
+	const app = harness({ customInputs: [["c", "\n"]], editorInputs: ["等待模型"] });
+	let started!: () => void;
+	const began = new Promise<void>((resolve) => { started = resolve; });
+	let observedAbort = false;
+	let instance: MemoryAssistant | undefined;
+	createCodingMemoryExtension({
+		createProjectStore: () => project,
+		createGlobalStore: () => undefined,
+		createMemoryAssistant: (_ctx, registry) => {
+			instance = new MemoryAssistant({
+				registry,
+				invoke: async (_context, signal) => {
+					started();
+					await new Promise<never>((_resolve, reject) => signal.addEventListener("abort", () => {
+						observedAbort = true;
+						reject(signal.reason);
+					}, { once: true }));
+				},
+			});
+			return instance;
+		},
+	})(app.pi as never);
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	const command = app.commands.get("memory")?.("", app.context);
+	await began;
+
+	await app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context);
+	await command;
+
+	assert.equal(observedAbort, true);
+	assert.deepEqual(instance?.getTranscript(), []);
+	await assert.rejects(instance!.send("disposed"), /disposed/iu);
+});
+
+test("chat mutation confirms and commits the assistant's existing draft exactly once", async (t) => {
+	const project = createTestMemoryStore();
+	const memory = project.addMemory({ type: "workflow", content: "Old workflow", source: {} });
+	const app = harness({
+		customInputs: [["c", "\n"], ["\x1b", "\x1b"]],
+		editorInputs: ["更新这条工作流"],
+		confirmations: [true],
+	});
+	createCodingMemoryExtension({
+		createProjectStore: () => project,
+		createGlobalStore: () => undefined,
+		createMemoryAssistant: (_ctx, registry) => new MemoryAssistant({
+			registry,
+			invoke: async () => ({
+				role: "assistant",
+				content: [{
+					type: "toolCall", id: "edit-call", name: "edit_memory",
+					arguments: { scope: "project", memoryId: memory.id, content: "New workflow" },
+				}],
+				api: "openai-responses", provider: "openai", model: "test", stopReason: "toolUse",
+				usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				timestamp: 1,
+			}),
+		}),
+	})(app.pi as never);
+	t.after(async () => app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context));
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+
+	await app.commands.get("memory")?.("", app.context);
+
+	assert.equal(project.getMemory(memory.id)?.content, "New workflow");
+	assert.deepEqual(project.listMemoryChangeSets().map((change) => ({
+		status: change.status,
+		createdBy: change.createdBy,
+		operationCount: change.operations.length,
+	})), [{ status: "committed", createdBy: "memory-llm", operationCount: 1 }]);
+});
 
 test("mutation subcommands use reviewed ChangeSets and never bypass cancellation", async (t) => {
 	const project = createTestMemoryStore();

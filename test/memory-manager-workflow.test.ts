@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtractionProgress } from "../extensions/coding-memory/domain/extraction-progress.ts";
 import type { ExtractionAttempt, ExtractionJob } from "../extensions/coding-memory/storage/extraction-store.ts";
-import { buildManagerRows, type MemoryWorkflowDiagnostics } from "../extensions/coding-memory/memory-manager-model.ts";
-import { extractionDiagnosticMarkdown, managerListMarkdown } from "../extensions/coding-memory/memory-manager-markdown.ts";
+import { buildManagerRows, managerFooter, type MemoryWorkflowDiagnostics, visibleMemoryAssistantTranscript } from "../extensions/coding-memory/memory-manager-model.ts";
+import { extractionDiagnosticMarkdown, managerListMarkdown, memoryAssistantMarkdown } from "../extensions/coding-memory/memory-manager-markdown.ts";
 
 const progress: ExtractionProgress = {
 	sessionId: "s1", branchId: "root", processedThroughEntryId: "e4", processedThroughSequence: 3,
@@ -46,4 +46,21 @@ test("manager markdown reports Progress, Job, Attempt, Active, and Candidate sta
 	assert.match(detail, /Attempt：.*1/u);
 	assert.match(detail, /provider unavailable/u);
 	assert.doesNotMatch(detail, /随回答生成|回答摘要/u);
+});
+
+test("manager exposes a bounded recoverable Memory Assistant chat page", () => {
+	const transcript = Array.from({ length: 15 }, (_value, index) => ({
+		role: index % 2 === 0 ? "user" as const : "assistant" as const,
+		text: `message-${index}`,
+	}));
+	assert.equal(visibleMemoryAssistantTranscript(transcript).length, 12);
+	const markdown = memoryAssistantMarkdown({ transcript, available: true, working: true });
+	assert.doesNotMatch(markdown, /message-0/u);
+	assert.match(markdown, /message\\-14/u);
+	assert.match(markdown, /当前管理窗口内/u);
+	assert.match(markdown, /正在处理/u);
+	assert.match(managerFooter(100)[0], /C 对话/u);
+	const unavailable = memoryAssistantMarkdown({ transcript: [], available: false });
+	assert.match(unavailable, /没有可用模型/u);
+	assert.match(unavailable, /Esc.*列表式管理/u);
 });

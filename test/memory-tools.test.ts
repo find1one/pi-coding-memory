@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createMemoryToolRegistry } from "../extensions/coding-memory/management/memory-tools.ts";
+import { ArtifactLineageService } from "../extensions/coding-memory/management/artifact-lineage.ts";
 import type { MemoryManagementOperation } from "../extensions/coding-memory/management/memory-change-set.ts";
 import { ScopedMemoryStore } from "../extensions/coding-memory/scoped-memory-store.ts";
 import { createTestMemoryStore } from "./helpers.ts";
@@ -104,6 +105,29 @@ test("future lineage and Capsule reads fail explicitly when capabilities are una
 			error: { code: "capability-unavailable", message: `${name} is not available` },
 		});
 	}
+});
+
+test("real lineage capability is available through the same read-only tool boundary", async (t) => {
+	const value = fixture();
+	t.after(value.close);
+	const memory = value.project.addMemory({
+		type: "workflow", content: "Authenticate with OIDC", source: { sessionId: "s1", entryId: "e1" },
+	});
+	const registry = createMemoryToolRegistry({
+		store: value.scoped,
+		createDraft: () => { throw new Error("unexpected draft"); },
+		lineage: new ArtifactLineageService(value.scoped),
+	});
+
+	const result = await registry.execute("get_artifact_lineage", {
+		artifactKind: "memory", artifactId: memory.id, scope: "project",
+	});
+
+	assert.equal(result.ok, true);
+	const lineageResult = result.ok ? result.value as { ok: boolean; lineage?: { sources: unknown[] } } : undefined;
+	assert.equal(lineageResult?.ok, true);
+	assert.equal(lineageResult?.lineage?.sources.length, 1);
+	assert.equal(value.project.listMemoryChangeSets().length, 0);
 });
 
 test("mutation tools persist only drafts and Memory LLM proposals are Candidate-only", async (t) => {

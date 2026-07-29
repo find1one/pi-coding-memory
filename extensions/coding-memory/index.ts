@@ -29,6 +29,10 @@ import {
 	promptExcerpt,
 } from "./format.ts";
 import { memoryHelpText, reviewAndCommitMemoryOperations, showMemoryManager } from "./memory-manager.ts";
+import { ArtifactLineageService } from "./management/artifact-lineage.ts";
+import { createPiMemoryAssistant, type MemoryAssistant } from "./management/memory-assistant.ts";
+import { createMemoryToolRegistry } from "./management/memory-tools.ts";
+import type { MemoryToolRegistry } from "./management/memory-tools.ts";
 import {
 	MemoryMutationCoordinator,
 	SerialMemoryMutationLock,
@@ -61,6 +65,7 @@ export interface CodingMemoryRuntimeDependencies {
 	readonly now?: () => Date;
 	readonly createTaskId?: () => string;
 	readonly createMutationLock?: () => MemoryMutationLock;
+	readonly createMemoryAssistant?: (ctx: ExtensionCommandContext, registry: MemoryToolRegistry) => MemoryAssistant;
 }
 
 interface RuntimeState {
@@ -71,6 +76,7 @@ interface RuntimeState {
 	readonly scheduler: MemoryTaskScheduler;
 	readonly mutationLock: MemoryMutationLock;
 	readonly coordinator: MemoryMutationCoordinator;
+	activeAssistant?: MemoryAssistant;
 	ctx: ExtensionContext;
 	gitBranch?: string;
 	selection?: RetrievalSelection;
@@ -226,6 +232,8 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 			runtime = undefined;
 			if (!state || state.closed) return;
 			state.accepting = false;
+			state.activeAssistant?.dispose();
+			state.activeAssistant = undefined;
 			await state.scheduler.shutdown();
 			state.closed = true;
 			state.store.close();
@@ -361,10 +369,30 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 				const action = actionPart.token;
 				if (!action) {
 					if (ctx.mode !== "tui") ctx.ui.notify(helpText(), "info");
-					else await showMemoryManager({
-						store: state.store, coordinator: state.coordinator, ctx, source: sourceFromContext(ctx),
-						workflowIdentity: { sessionId: state.sessionId, branchId: state.piBranchId },
-					});
+					else {
+						const createAssistant = ctx.model ? () => {
+							const lineage = new ArtifactLineageService(state.store);
+							const registry = createMemoryToolRegistry({
+								store: state.store,
+								createDraft: (operations) => state.coordinator.createDraft(operations, "memory-llm"),
+								lineage,
+							});
+							const assistant = dependencies.createMemoryAssistant?.(ctx, registry) ??
+								createPiMemoryAssistant(ctx, registry);
+							state.activeAssistant = assistant;
+							return assistant;
+						} : undefined;
+						try {
+							await showMemoryManager({
+								store: state.store, coordinator: state.coordinator, ctx, source: sourceFromContext(ctx),
+								workflowIdentity: { sessionId: state.sessionId, branchId: state.piBranchId },
+								createAssistant,
+							});
+						} finally {
+							state.activeAssistant?.dispose();
+							state.activeAssistant = undefined;
+						}
+					}
 					return;
 				}
 				switch (action) {

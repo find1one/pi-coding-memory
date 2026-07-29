@@ -10,6 +10,7 @@ import {
 	recoveryMarkdown,
 	replacementPickerMarkdown,
 	tokenBudgetMarkdown,
+	memoryAssistantMarkdown,
 } from "./memory-manager-markdown.ts";
 import {
 	buildManagerRows,
@@ -32,12 +33,14 @@ import {
 	type MemorySource,
 } from "./memory-store.ts";
 import type { MemoryManagementOperation } from "./management/memory-change-set.ts";
+import type { MemoryAssistant } from "./management/memory-assistant.ts";
 import {
 	type MemoryMutationCommitResult,
 	MemoryMutationCoordinator,
 } from "./management/mutation-coordinator.ts";
 import { buildFtsQuery, MEMORY_TOKEN_BUDGET_OPTIONS, type MemoryTokenBudget } from "./retrieval.ts";
 import type { MemoryListItem, ScopedMemoryStore } from "./scoped-memory-store.ts";
+import type { MemoryChangeSet } from "./storage/management-store.ts";
 
 type ManagerPage =
 	| "list"
@@ -50,6 +53,7 @@ type ManagerPage =
 	| "diagnostic"
 	| "recovery"
 	| "filter"
+	| "chat"
 	| "help";
 
 interface ManagerState {
@@ -75,6 +79,7 @@ type ManagerAction =
 	| { type: "toggleAuto" }
 	| { type: "setTokenBudget"; tokenBudget: MemoryTokenBudget }
 	| { type: "search" }
+	| { type: "chatPrompt" }
 	| { type: "acceptCandidate"; candidate: MemoryCandidate; scope: MemoryScope; fromQueue: boolean }
 	| { type: "editCandidate"; candidate: MemoryCandidate; fromQueue: boolean; acceptAfterEdit: boolean }
 	| { type: "changeCandidateScope"; candidate: MemoryCandidate }
@@ -95,6 +100,7 @@ interface MemoryManagerOptions {
 	source: MemorySource;
 	initialPage?: ManagerPage;
 	workflowIdentity?: { sessionId: string; branchId: string };
+	createAssistant?: () => MemoryAssistant;
 }
 
 export async function reviewAndCommitMemoryOperations(input: {
@@ -103,8 +109,33 @@ export async function reviewAndCommitMemoryOperations(input: {
 	readonly operations: readonly MemoryManagementOperation[];
 }): Promise<MemoryMutationCommitResult | undefined> {
 	const draft = input.coordinator.createDraft(input.operations, "manual-ui");
-	input.coordinator.requestConfirmation(draft.id, "manual-ui");
-	const preview = draft.operations.map((operation) => JSON.stringify(operation.afterPreview, null, 2)).join("\n\n");
+	return reviewAndCommitMemoryChangeSet({ coordinator: input.coordinator, ctx: input.ctx, changeSet: draft });
+}
+
+function changeSetReviewBody(changeSet: MemoryChangeSet): string {
+	const preview = changeSet.operations.map((operation) => JSON.stringify(operation.afterPreview, null, 2)).join("\n\n");
+	const scopes = [...new Set(changeSet.operations.flatMap((operation) => {
+		const typed = operation.typedOperation;
+		return typed.scope === "project" || typed.scope === "global" ? [typed.scope] : [];
+	}))];
+	const details = [
+		`ChangeSet: ${changeSet.id}`,
+		`目标数量: ${changeSet.operations.length}`,
+		`Scope: ${scopes.length > 0 ? scopes.join(", ") : "project"}`,
+	];
+	if (changeSet.riskLevel === "strong") details.push("不可逆影响: 此操作可能永久删除、替代或跨范围移动数据。提交后不能自动撤销。");
+	return `${details.join("\n")}\n\n${preview}`;
+}
+
+export async function reviewAndCommitMemoryChangeSet(input: {
+	readonly coordinator: MemoryMutationCoordinator;
+	readonly ctx: ExtensionCommandContext;
+	readonly changeSet: MemoryChangeSet;
+}): Promise<MemoryMutationCommitResult | undefined> {
+	const draft = input.changeSet;
+	if (draft.status !== "draft") throw new Error(`Memory ChangeSet is not a draft: ${draft.id}`);
+	input.coordinator.requestConfirmation(draft.id, draft.createdBy);
+	const preview = changeSetReviewBody(draft);
 	if (!input.ctx.hasUI) {
 		input.coordinator.reject(draft.id, "manual-ui", "Interactive confirmation was unavailable");
 		throw new Error(`Memory mutation requires interactive confirmation. ChangeSet ${draft.id} was rejected.\n${preview}`);
@@ -296,6 +327,7 @@ async function runAction(
 				| "close"
 				| "add"
 				| "search"
+				| "chatPrompt"
 				| "toggleAuto"
 				| "setTokenBudget"
 				| "acceptCandidate"
@@ -362,6 +394,7 @@ async function runAction(
 
 export async function showMemoryManager(options: MemoryManagerOptions): Promise<void> {
 	const { ctx, store } = options;
+	const assistant = options.createAssistant?.();
 	const state: ManagerState = {
 		page: options.initialPage ?? "list",
 		filter: "all",
@@ -387,6 +420,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 		state.checkedCandidateIds.clear();
 	};
 
+	try {
 	while (true) {
 		store.cleanupExpiredCandidates();
 		const pendingCandidates = store.listPendingCandidates();
@@ -449,7 +483,13 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 				if (state.page === "list" && selectedRow) state.selectedKey = selectedRow.key;
 				let source: string;
 				let footer: string[];
-				if (state.page === "detail") {
+				if (state.page === "chat") {
+					source = memoryAssistantMarkdown({
+						transcript: assistant?.getTranscript() ?? [],
+						available: Boolean(assistant),
+					});
+					footer = [assistant ? "Enter 输入 · Esc 返回列表" : "Esc 返回列表"];
+				} else if (state.page === "detail") {
 					const item = selectedRow?.kind === "memory" ? selectedRow.item : undefined;
 					source = detailMarkdown(item, actionIndex, showAdvancedDetails);
 					footer = ["↑↓ 选择 · Enter 确认 · Esc 返回"];
@@ -522,6 +562,12 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 					keybindings.matches?.(data, "tui.select.confirm") || matchesKey(data, Key.enter) || data === "\n";
 				const escapePressed = keybindings.matches?.(data, "tui.select.cancel") || matchesKey(data, Key.escape);
 
+				if (state.page === "chat") {
+					if (escapePressed) state.page = "list";
+					else if (enter && assistant) done({ type: "chatPrompt" });
+					tui.requestRender();
+					return;
+				}
 				if (state.page === "help") {
 					if (escapePressed) state.page = "list";
 					else if (down) helpOffset += 1;
@@ -735,7 +781,8 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 						state.selectedKey = rows[candidateIndex]!.key;
 						state.page = "candidate";
 					} else ctx.ui.notify("没有待确认的记忆建议", "info");
-				} else if (data.toLocaleLowerCase() === "t") done({ type: "toggleAuto" });
+				} else if (data.toLocaleLowerCase() === "c") state.page = "chat";
+				else if (data.toLocaleLowerCase() === "t") done({ type: "toggleAuto" });
 				else if (data.toLocaleLowerCase() === "b") state.page = "budget";
 				else if (data.toLocaleLowerCase() === "a") {
 					if (pickerCandidates.length === 0) done({ type: "add" });
@@ -752,6 +799,35 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 
 		if (action.type === "close") return;
 		try {
+			if (action.type === "chatPrompt") {
+				if (!assistant) {
+					ctx.ui.notify("当前没有可用的 Memory Assistant 模型", "warning");
+					continue;
+				}
+				const prompt = await ctx.ui.editor("Memory Assistant · 输入问题");
+				if (!prompt?.trim()) continue;
+				ctx.ui.setWorkingMessage("Memory Assistant 正在处理…");
+				ctx.ui.setWorkingVisible(true);
+				try {
+					const result = await assistant.send(prompt);
+					if (result.status === "change-set") {
+						const committed = await reviewAndCommitMemoryChangeSet({
+							coordinator: options.coordinator,
+							ctx,
+							changeSet: result.changeSet,
+						});
+						assistant.recordChangeSetOutcome(
+							result.changeSet.id,
+							committed?.status ?? "rejected",
+						);
+					}
+				} finally {
+					ctx.ui.setWorkingVisible(false);
+					ctx.ui.setWorkingMessage();
+				}
+				state.page = "chat";
+				continue;
+			}
 			if (action.type === "retryRecovery") {
 				store.retryRecoveryOperation(action.recovery.id);
 				state.page = "list";
@@ -875,6 +951,9 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 			}
 			ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
 		}
+	}
+	} finally {
+		assistant?.dispose();
 	}
 }
 

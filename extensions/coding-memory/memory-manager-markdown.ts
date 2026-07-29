@@ -1,4 +1,5 @@
-import { extractionJobLabel, type ManagerListRow, MEMORY_FILTERS, type MemoryFilter, type MemoryWorkflowDiagnostics } from "./memory-manager-model.ts";
+import { extractionJobLabel, type ManagerListRow, MEMORY_FILTERS, type MemoryFilter, type MemoryWorkflowDiagnostics, visibleMemoryAssistantTranscript } from "./memory-manager-model.ts";
+import type { MemoryAssistantTranscriptEntry } from "./management/memory-assistant.ts";
 import type {
 	MemoryCandidate,
 	MemoryRecord,
@@ -56,7 +57,7 @@ export interface ManagerListMarkdownInput {
 }
 
 export function managerListMarkdown(input: ManagerListMarkdownInput): string {
-	const lines = ["# Memory", "", "保存 Agent 以后需要记住的信息。", ""];
+	const lines = ["# Memory", "", "保存 Agent 以后需要记住的信息。按 `C` 可与 Memory Assistant 对话。", ""];
 	lines.push(`**五回合自动整理：** ${input.autoExtractionEnabled ? "开启" : "关闭"} · 按 \`T\` 切换`, "");
 	const budget = MEMORY_TOKEN_BUDGET_OPTIONS.find((option) => option.value === input.tokenBudget)!;
 	lines.push(`**记忆预算：** ${budget.label} · ${budget.value.toLocaleString()} token · 按 \`B\` 切换`, "");
@@ -121,6 +122,26 @@ export function managerListMarkdown(input: ManagerListMarkdownInput): string {
 	if (input.rows.length > visible.length) {
 		lines.push(`_显示 ${visibleStart + 1}–${visibleStart + visible.length} / ${input.rows.length}_`);
 	}
+	return lines.join("\n");
+}
+
+export function memoryAssistantMarkdown(input: {
+	readonly transcript: readonly MemoryAssistantTranscriptEntry[];
+	readonly available: boolean;
+	readonly working?: boolean;
+}): string {
+	const lines = ["# Memory Assistant", "", "这段对话只保存在当前管理窗口内，关闭 `/memory` 后销毁。", ""];
+	if (!input.available) {
+		lines.push("> 当前没有可用模型。你仍可按 `Esc` 返回列表式管理。", "");
+	}
+	const visible = visibleMemoryAssistantTranscript(input.transcript);
+	if (visible.length === 0) lines.push("可以搜索、解释或提出 Memory 变更。所有变更都会先显示 diff 并等待确认。", "");
+	for (const entry of visible) {
+		const label = entry.role === "user" ? "你" : entry.role === "change-set" ? "待确认变更" : entry.role === "error" ? "错误" : "Memory Assistant";
+		lines.push(`## ${label}`, "", escapeMemoryMarkdown(entry.text), "");
+		if (entry.changeSetId) lines.push(`- ChangeSet: \`${escapeMemoryMarkdown(entry.changeSetId)}\` · ${entry.riskLevel === "strong" ? "强确认" : "普通确认"}`, "");
+	}
+	if (input.working) lines.push("_Memory Assistant 正在处理…_", "");
 	return lines.join("\n");
 }
 
