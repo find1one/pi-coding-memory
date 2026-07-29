@@ -122,8 +122,12 @@ test("shutdown does not interrupt a task after it enters the commit gate", async
 	await shutdown;
 });
 
-test("Capsule waits for its named barrier and completes as unsupported in stage one", async () => {
-	const scheduler = new MemoryTaskScheduler(async (task) => ({ taskId: task.id, status: "completed" }));
+test("Capsule waits for its named barrier and then executes exactly once", async () => {
+	const executed: string[] = [];
+	const scheduler = new MemoryTaskScheduler(async (task) => {
+		executed.push(task.id);
+		return { taskId: task.id, status: "completed" };
+	});
 	const barrier = extraction("barrier", 0, 3);
 	const capsule: MemoryTask = {
 		id: "capsule", type: "capsule", status: "queued", range: range(0, 3), reason: "agent",
@@ -132,8 +136,36 @@ test("Capsule waits for its named barrier and completes as unsupported in stage 
 	const barrierResult = scheduler.enqueue(barrier);
 	const capsuleResult = scheduler.enqueue(capsule);
 	assert.equal((await barrierResult).status, "completed");
-	assert.deepEqual(await capsuleResult, {
-		taskId: "capsule", status: "completed", code: "unsupported-until-stage-3",
+	assert.deepEqual(await capsuleResult, { taskId: "capsule", status: "completed" });
+	assert.deepEqual(executed, ["barrier", "capsule"]);
+	await scheduler.shutdown();
+});
+
+test("Capsule without a barrier executes while missing or failed barriers fail closed", async () => {
+	const executed: string[] = [];
+	const scheduler = new MemoryTaskScheduler(async (task) => {
+		executed.push(task.id);
+		return { taskId: task.id, status: task.id === "failed-barrier" ? "failed" : "completed" };
 	});
+	const direct: MemoryTask = { id: "direct", type: "capsule", status: "queued", range: range(0, 1), reason: "manual" };
+	assert.equal((await scheduler.enqueue(direct)).status, "completed");
+	const missing: MemoryTask = {
+		id: "missing", type: "capsule", status: "queued", range: range(0, 1), reason: "agent",
+		waitingForExtractionTaskId: "never-enqueued",
+	};
+	assert.deepEqual(await scheduler.enqueue(missing), {
+		taskId: "missing", status: "failed", code: "extraction-barrier-not-completed",
+	});
+	const failedBarrier = scheduler.enqueue(extraction("failed-barrier", 2, 3));
+	const blocked: MemoryTask = {
+		id: "blocked", type: "capsule", status: "queued", range: range(2, 3), reason: "context-pressure",
+		waitingForExtractionTaskId: "failed-barrier",
+	};
+	const blockedResult = scheduler.enqueue(blocked);
+	assert.equal((await failedBarrier).status, "failed");
+	assert.deepEqual(await blockedResult, {
+		taskId: "blocked", status: "failed", code: "extraction-barrier-not-completed",
+	});
+	assert.deepEqual(executed, ["direct", "failed-barrier"]);
 	await scheduler.shutdown();
 });

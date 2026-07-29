@@ -177,7 +177,6 @@ export class MemoryTaskScheduler {
 			if (barrierId && this.resultsById.get(barrierId)?.status !== "completed") {
 				return { taskId: record.task.id, status: "failed", code: "extraction-barrier-not-completed" };
 			}
-			return { taskId: record.task.id, status: "completed", code: "unsupported-until-stage-3" };
 		}
 		const control: SchedulerTaskControl = {
 			signal: record.controller.signal,

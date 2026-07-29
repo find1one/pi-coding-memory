@@ -78,6 +78,7 @@ test("Capsule below cursor needs no barrier and Capsule beyond cursor waits for 
 	assert.deepEqual([result.tasks[0].range.startSequence, result.tasks[0].range.endSequence], [2, 5]);
 	assert.equal(result.tasks[1].type, "capsule");
 	assert.equal(result.tasks[1].type === "capsule" && result.tasks[1].waitingForExtractionTaskId, "task-1");
+	assert.deepEqual([result.tasks[1].range.startEntryId, result.tasks[1].range.endEntryId], ["u1", "a3"]);
 });
 
 test("controller rejects stale boundaries, reversed Capsule ranges, and identity mismatch", () => {
