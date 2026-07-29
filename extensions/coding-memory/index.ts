@@ -290,7 +290,6 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 			state.ctx = ctx;
 			const branch = branchForState(state);
 			let progress = progressFor(state, branch);
-			state.store.putExtractionProgress(progress);
 			if (scope.type === "selected-range") {
 				const selected = resolveExtractionRange(branch, scope);
 				const pending = collectCompletedUserTurns(branch).filter((turn) => turn.endSequence > progress.processedThroughSequence);

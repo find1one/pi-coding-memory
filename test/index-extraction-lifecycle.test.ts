@@ -117,6 +117,72 @@ test("selected range can explicitly Skip a preceding gap without storing its con
 	assert.equal(JSON.stringify(project.listExtractionOperations(skip.id)).includes("private gap body"), false);
 });
 
+test("selected range can organize its gap before manual review", async (t) => {
+	const project = createTestMemoryStore();
+	let calls = 0;
+	const app = harness({ selections: ["整理 gap 并继续"] });
+	createCodingMemoryExtension({
+		createProjectStore: () => project,
+		createGlobalStore: () => undefined,
+		extract: async () => { calls += 1; return { proposals: [], rejects: [] }; },
+	})(app.pi as never);
+	t.after(async () => app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context));
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	for (let turn = 1; turn <= 3; turn += 1) {
+		const parentId = app.entries.at(-1)?.id ?? null;
+		app.entries.push({ type: "message", id: `u${turn}`, parentId, timestamp: "2026-07-29T00:00:00.000Z", message: { role: "user", content: `request ${turn}`, timestamp: 1 } });
+		app.entries.push(assistant(`a${turn}`, `u${turn}`, `answer ${turn}`));
+	}
+	await app.commands.get("memory")?.("extract range u3 a3", app.context);
+	assert.equal(calls, 2);
+	assert.equal(project.getExtractionProgress("s1", "root")?.processedThroughSequence, 5);
+	assert.deepEqual(new Set(project.listRecentExtractionJobs().map((job) => job.mode)), new Set(["automatic", "manual-review"]));
+});
+
+test("cancelled and non-interactive selected gaps perform no writes", async () => {
+	for (const interactive of [true, false]) {
+		const project = createTestMemoryStore();
+		const app = harness({ selections: interactive ? ["取消"] : [] });
+		app.context.hasUI = interactive;
+		app.context.mode = interactive ? "tui" : "print";
+		createCodingMemoryExtension({ createProjectStore: () => project, createGlobalStore: () => undefined })(app.pi as never);
+		await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+		for (let turn = 1; turn <= 2; turn += 1) {
+			const parentId = app.entries.at(-1)?.id ?? null;
+			app.entries.push({ type: "message", id: `u${turn}`, parentId, timestamp: "2026-07-29T00:00:00.000Z", message: { role: "user", content: `request ${turn}`, timestamp: 1 } });
+			app.entries.push(assistant(`a${turn}`, `u${turn}`, `answer ${turn}`));
+		}
+		await app.commands.get("memory")?.("extract range u2 a2", app.context);
+		assert.equal(project.listRecentExtractionJobs().length, 0);
+		assert.equal(project.getExtractionProgress("s1", "root"), undefined);
+		await app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context);
+	}
+});
+
+test("manual recent and all command scopes use the shared Runner", async () => {
+	for (const command of ["extract recent 2", "extract all"]) {
+		const project = createTestMemoryStore();
+		let calls = 0;
+		const app = harness();
+		createCodingMemoryExtension({
+			createProjectStore: () => project,
+			createGlobalStore: () => undefined,
+			extract: async () => { calls += 1; return { proposals: [], rejects: [] }; },
+		})(app.pi as never);
+		await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+		for (let turn = 1; turn <= 2; turn += 1) {
+			const parentId = app.entries.at(-1)?.id ?? null;
+			app.entries.push({ type: "message", id: `u${turn}`, parentId, timestamp: "2026-07-29T00:00:00.000Z", message: { role: "user", content: `request ${turn}`, timestamp: 1 } });
+			app.entries.push(assistant(`a${turn}`, `u${turn}`, `answer ${turn}`));
+		}
+		await app.commands.get("memory")?.(command, app.context);
+		assert.equal(calls, 1);
+		assert.equal(project.listRecentExtractionJobs()[0]?.mode, "manual-review");
+		assert.equal(project.getExtractionProgress("s1", "root")?.processedThroughSequence, 3);
+		await app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context);
+	}
+});
+
 test("shutdown aborts an in-flight lifecycle Extraction and closes the Store once", async () => {
 	const project = createTestMemoryStore();
 	let closeCount = 0;
