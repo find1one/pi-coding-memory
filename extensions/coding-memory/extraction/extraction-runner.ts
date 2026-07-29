@@ -9,18 +9,23 @@ import { evaluateMemoryPolicy, type MemoryPolicyResult } from "../domain/memory-
 import {
 	collectCompletedUserTurns,
 	resolveExtractionRange,
+	type CompletedUserTurn,
 	type OrderedSessionEntry,
 	type ResolvedExtractionRange,
 	type SessionBranchIndex,
 } from "../domain/session-turns.ts";
-import type { ExtractionTask } from "../domain/task-types.ts";
+import type { ExtractionTask, TaskRangeRef } from "../domain/task-types.ts";
 import type { MemoryRecord, ExtractionArtifactEffect, MemoryType, MemoryScope } from "../memory-store.ts";
 import type { MemoryMutationLock } from "../management/mutation-coordinator.ts";
 import type { ScopedMemoryStore } from "../scoped-memory-store.ts";
 import type { ExtractionOperationCommit } from "../storage/extraction-store.ts";
 import type { ScheduledTaskResult, SchedulerTaskControl } from "../workflow/task-scheduler.ts";
 import { buildEvidenceBundle, type EvidenceBundle } from "./evidence-bundle.ts";
-import type { ParsedMemoryOperations, ProposedMemoryOperation } from "./memory-extractor.ts";
+import {
+	MemoryExtractorOutputError,
+	type ParsedMemoryOperations,
+	type ProposedMemoryOperation,
+} from "./memory-extractor.ts";
 
 export interface ExtractionRunnerDependencies {
 	readonly store: ScopedMemoryStore;
@@ -40,6 +45,16 @@ export interface ExtractionRunResult {
 	readonly status: "committed" | "failed" | "cancelled";
 	readonly reused: boolean;
 	readonly recovered: boolean;
+	readonly operationCount: number;
+	readonly failureKind?: "transient" | "terminal";
+}
+
+export interface ExtractionRecoveryResult {
+	readonly taskId: string;
+	readonly status: "committed" | "partial" | "failed" | "cancelled";
+	readonly code?: "partial-extraction" | "extraction-failed" | "cancelled";
+	readonly committedRanges: readonly TaskRangeRef[];
+	readonly failedRange?: TaskRangeRef;
 	readonly operationCount: number;
 }
 
@@ -230,15 +245,17 @@ export class ExtractionRunner {
 				store.saveGeneratedExtractionProposals(claimed.job.id, proposals);
 			} catch (error) {
 				const cancelled = signal.aborted;
+				const failureKind = !cancelled && error instanceof MemoryExtractorOutputError ? "terminal" : "transient";
 				const message = redactLikelySecrets(error instanceof Error ? error.message : "Extraction failed");
 				store.finishExtractionAttempt(attempt.id, {
 					status: cancelled ? "interrupted" : "failed",
-					errorCategory: cancelled ? "cancelled" : "llm-failed",
+					errorCategory: cancelled ? "cancelled" : failureKind === "terminal" ? "invalid-output" : "llm-failed",
 					redactedError: message || "Extraction failed",
 				});
 				return {
 					taskId: task.id, jobId: claimed.job.id, status: cancelled ? "cancelled" : "failed",
 					reused: false, recovered: false, operationCount: 0,
+					...(cancelled ? {} : { failureKind }),
 				};
 			}
 		}
@@ -292,6 +309,105 @@ export class ExtractionRunner {
 			: commitResult();
 	}
 
+	private taskForTurns(parent: ExtractionTask, turns: readonly CompletedUserTurn[]): ExtractionTask {
+		const first = turns[0];
+		const last = turns.at(-1);
+		if (!first || !last) throw new Error("Recovery child requires at least one complete turn");
+		return Object.freeze({
+			id: `${parent.id}:recovery:${first.startSequence}-${last.endSequence}`,
+			type: "extraction",
+			status: "queued",
+			mode: parent.mode,
+			trigger: "recovery",
+			range: Object.freeze({
+				sessionId: parent.range.sessionId,
+				branchId: parent.range.branchId,
+				startEntryId: first.startEntryId,
+				endEntryId: last.endEntryId,
+				startSequence: first.startSequence,
+				endSequence: last.endSequence,
+			}),
+		});
+	}
+
+	private frozenRecovery(result: ExtractionRecoveryResult): ExtractionRecoveryResult {
+		return Object.freeze({
+			...result,
+			committedRanges: Object.freeze(result.committedRanges.map((range) => Object.freeze({ ...range }))),
+			...(result.failedRange ? { failedRange: Object.freeze({ ...result.failedRange }) } : {}),
+		});
+	}
+
+	async runWithRecovery(
+		task: ExtractionTask,
+		signal: AbortSignal,
+		candidateOnlyEntryIds: ReadonlySet<string> | (() => ReadonlySet<string>) = new Set(),
+		commitControl?: Pick<SchedulerTaskControl, "enterCommitGate" | "leaveCommitGate">,
+	): Promise<ExtractionRecoveryResult> {
+		const attempt = async (): Promise<ExtractionRunResult> =>
+			this.run(task, signal, candidateOnlyEntryIds, commitControl);
+		let result: ExtractionRunResult;
+		try {
+			result = await attempt();
+		} catch {
+			return this.frozenRecovery({
+				taskId: task.id,
+				status: signal.aborted ? "cancelled" : "failed",
+				code: signal.aborted ? "cancelled" : "extraction-failed",
+				committedRanges: [],
+				failedRange: task.range,
+				operationCount: 0,
+			});
+		}
+		if (result.status === "committed") {
+			return this.frozenRecovery({ taskId: task.id, status: "committed", committedRanges: [task.range], operationCount: result.operationCount });
+		}
+		if (result.status === "cancelled" || signal.aborted) {
+			return this.frozenRecovery({ taskId: task.id, status: "cancelled", code: "cancelled", committedRanges: [], failedRange: task.range, operationCount: 0 });
+		}
+		if (result.failureKind === "terminal") {
+			return this.frozenRecovery({ taskId: task.id, status: "failed", code: "extraction-failed", committedRanges: [], failedRange: task.range, operationCount: 0 });
+		}
+		if (this.dependencies.store.listExtractionAttempts(result.jobId).length < 2) {
+			try {
+				result = await attempt();
+			} catch {
+				return this.frozenRecovery({ taskId: task.id, status: signal.aborted ? "cancelled" : "failed", code: signal.aborted ? "cancelled" : "extraction-failed", committedRanges: [], failedRange: task.range, operationCount: 0 });
+			}
+			if (result.status === "committed") {
+				return this.frozenRecovery({ taskId: task.id, status: "committed", committedRanges: [task.range], operationCount: result.operationCount });
+			}
+			if (result.status === "cancelled" || signal.aborted) {
+				return this.frozenRecovery({ taskId: task.id, status: "cancelled", code: "cancelled", committedRanges: [], failedRange: task.range, operationCount: 0 });
+			}
+			if (result.failureKind === "terminal") {
+				return this.frozenRecovery({ taskId: task.id, status: "failed", code: "extraction-failed", committedRanges: [], failedRange: task.range, operationCount: 0 });
+			}
+		}
+
+		const { range } = this.resolveRange(task);
+		if (range.turns.length <= 1) {
+			return this.frozenRecovery({ taskId: task.id, status: "failed", code: "extraction-failed", committedRanges: [], failedRange: task.range, operationCount: 0 });
+		}
+		const midpoint = Math.ceil(range.turns.length / 2);
+		const left = await this.runWithRecovery(
+			this.taskForTurns(task, range.turns.slice(0, midpoint)), signal, candidateOnlyEntryIds, commitControl,
+		);
+		if (left.status !== "committed") return this.frozenRecovery({ ...left, taskId: task.id });
+		const right = await this.runWithRecovery(
+			this.taskForTurns(task, range.turns.slice(midpoint)), signal, candidateOnlyEntryIds, commitControl,
+		);
+		const committedRanges = [...left.committedRanges, ...right.committedRanges];
+		const operationCount = left.operationCount + right.operationCount;
+		if (right.status === "committed") {
+			return this.frozenRecovery({ taskId: task.id, status: "committed", committedRanges, operationCount });
+		}
+		if (right.status === "cancelled") {
+			return this.frozenRecovery({ taskId: task.id, status: "cancelled", code: "cancelled", committedRanges, failedRange: right.failedRange, operationCount });
+		}
+		return this.frozenRecovery({ taskId: task.id, status: "partial", code: "partial-extraction", committedRanges, failedRange: right.failedRange, operationCount });
+	}
+
 	async runScheduled(task: ExtractionTask, control: SchedulerTaskControl): Promise<ScheduledTaskResult> {
 		const selectedEvidence = (): ReadonlySet<string> => {
 			const ranges = control.candidateOnlyRanges();
@@ -301,11 +417,11 @@ export class ExtractionRunner {
 				entry.sequence >= range.startSequence && entry.sequence <= range.endSequence,
 			)).map((entry) => entry.entryId));
 		};
-		const result = await this.run(task, control.signal, selectedEvidence, control);
+		const result = await this.runWithRecovery(task, control.signal, selectedEvidence, control);
 		return {
 			taskId: task.id,
-			status: result.status === "committed" ? "completed" : result.status,
-			...(result.status === "failed" ? { code: "extraction-failed" } : {}),
+			status: result.status === "committed" || result.status === "partial" ? "completed" : result.status,
+			...(result.code ? { code: result.code } : {}),
 		};
 	}
 }

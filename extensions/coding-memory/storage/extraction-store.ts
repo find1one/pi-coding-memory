@@ -254,6 +254,16 @@ export class ExtractionStore {
 		return rows.map((row) => this.jobFromRow(row));
 	}
 
+	listRecoverableJobs(sessionId: string, branchId: string, limit = 100): readonly ExtractionJob[] {
+		if (!Number.isInteger(limit) || limit <= 0 || limit > 500) throw new TypeError("Recoverable Job limit must be between 1 and 500");
+		const rows = this.db.prepare(`
+			SELECT * FROM extraction_jobs
+			WHERE session_id = ? AND branch_id = ? AND status IN ('pending', 'running', 'generated', 'failed')
+			ORDER BY start_sequence, end_sequence DESC, updated_at, id LIMIT ?
+		`).all(required(sessionId, "Session ID"), required(branchId, "Branch ID"), limit) as unknown as JobRow[];
+		return Object.freeze(rows.map((row) => Object.freeze(this.jobFromRow(row))));
+	}
+
 	listOperations(jobId?: string): readonly ExtractionOperationCommit[] {
 		const rows = (jobId
 			? this.db.prepare("SELECT * FROM memory_operations WHERE job_id = ? ORDER BY proposal_index").all(jobId)

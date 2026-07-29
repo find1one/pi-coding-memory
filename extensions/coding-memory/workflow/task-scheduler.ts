@@ -1,4 +1,70 @@
 import type { ExtractionTask, MemoryTask, TaskRangeRef } from "../domain/task-types.ts";
+import type { ExtractionProgress } from "../domain/extraction-progress.ts";
+import type { SessionBranchIndex } from "../domain/session-turns.ts";
+import type { ExtractionJob } from "../storage/extraction-store.ts";
+
+export type RecoveryTaskErrorCode = "identity-mismatch" | "cursor-crossing-job" | "stale-job-range";
+
+export class RecoveryTaskError extends Error {
+	readonly code: RecoveryTaskErrorCode;
+
+	constructor(code: RecoveryTaskErrorCode, message: string) {
+		super(message);
+		this.name = "RecoveryTaskError";
+		this.code = code;
+	}
+}
+
+export function rebuildExtractionTasks(input: {
+	readonly branch: SessionBranchIndex;
+	readonly progress: ExtractionProgress;
+	readonly jobs: readonly ExtractionJob[];
+}): readonly ExtractionTask[] {
+	if (input.branch.sessionId !== input.progress.sessionId || input.branch.branchId !== input.progress.branchId) {
+		throw new RecoveryTaskError("identity-mismatch", "Recovery branch and Progress identity do not match");
+	}
+	const pending: ExtractionTask[] = [];
+	for (const job of input.jobs) {
+		if (job.status === "committed" || job.sessionId !== input.branch.sessionId || job.branchId !== input.branch.branchId) continue;
+		if (job.endSequence <= input.progress.processedThroughSequence) continue;
+		if (job.startSequence <= input.progress.processedThroughSequence) {
+			throw new RecoveryTaskError("cursor-crossing-job", `Recoverable Job ${job.id} crosses the current cursor`);
+		}
+		if (input.branch.entries[job.startSequence]?.entryId !== job.startEntryId ||
+			input.branch.entries[job.endSequence]?.entryId !== job.endEntryId) {
+			throw new RecoveryTaskError("stale-job-range", `Recoverable Job ${job.id} no longer matches the current branch`);
+		}
+		const current = pending.at(-1);
+		if (current && current.mode === job.mode && job.startSequence <= current.range.endSequence) {
+			const startsEarlier = job.startSequence < current.range.startSequence;
+			const endsLater = job.endSequence > current.range.endSequence;
+			pending[pending.length - 1] = Object.freeze({
+				...current,
+				range: Object.freeze({
+					...current.range,
+					startEntryId: startsEarlier ? job.startEntryId : current.range.startEntryId,
+					endEntryId: endsLater ? job.endEntryId : current.range.endEntryId,
+					startSequence: Math.min(current.range.startSequence, job.startSequence),
+					endSequence: Math.max(current.range.endSequence, job.endSequence),
+				}),
+			});
+			continue;
+		}
+		pending.push(Object.freeze({
+			id: `recovery:${job.id}`,
+			type: "extraction",
+			status: "queued",
+			mode: job.mode,
+			trigger: "recovery",
+			range: Object.freeze({
+				sessionId: job.sessionId, branchId: job.branchId,
+				startEntryId: job.startEntryId, endEntryId: job.endEntryId,
+				startSequence: job.startSequence, endSequence: job.endSequence,
+			}),
+		}));
+	}
+	return Object.freeze(pending);
+}
 
 export interface ScheduledTaskResult {
 	readonly taskId: string;
