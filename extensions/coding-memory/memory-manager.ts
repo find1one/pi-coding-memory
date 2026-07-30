@@ -177,7 +177,11 @@ Memory 用来保存希望 Agent 在以后的对话中继续遵守的信息。
 - \`A\` 添加或审核候选 · \`R\` 打开第一条待确认建议 · \`T\` 切换五回合自动整理
 - \`B\` 切换记忆预算 · \`/\` 搜索 · \`F\` 筛选 · \`?\` 查看此帮助
 
-系统每五个真实用户回合批量整理一次。低风险且证据充分的项目记忆可自动生效；其余变更进入**待确认**。
+系统只在三种条件下整理原始对话：每完成五个真实用户回合、Capsule 前置 barrier、或用户通过 \`/memory extract\` 手动指定范围。管理对话、工具调用、重试和 continuation 不计回合。
+
+自动整理中，低风险且证据充分的项目约束、决策、流程和失败可成为 **Active**；全局、高影响、冲突、低置信度和全部手动整理结果进入 **Candidate**。Candidate 不会注入主 Agent。
+
+每个 Session 分支用单调 **Cursor** 标记已连续处理范围。手动范围跨过 gap 时只能先自动整理 gap、明确确认 **Skip**，或取消；Skip 只写 content-free audit。
 
 ## 保存在哪里？
 
@@ -198,6 +202,10 @@ Agent 会根据当前任务自动寻找相关记忆。固定记忆会被优先�
 ## 高级功能
 
 > 按 \`Enter\` 展开高级命令
+
+**Normal Capsule** 只覆盖 Cursor 内安全连续区间；预计硬溢出时才会请求一次性授权 **Emergency Capsule**，且 Emergency 不推进 Cursor。停用 Capsule 会恢复原始 Entry；系统从不改写或删除原始 Session。
+
+与 Memory Assistant 对话产生的 mutation 先形成 typed **ChangeSet**，展示 preview 后才确认提交；高风险操作要求强确认，过期 preview 会标记 stale。
 
 普通使用不需要记住命令语法。`;
 

@@ -4,15 +4,18 @@ import { candidateFingerprint } from "../extensions/coding-memory/candidate-cons
 import { ScopedMemoryStore } from "../extensions/coding-memory/scoped-memory-store.ts";
 import { createTestMemoryStore } from "./helpers.ts";
 
-function startRun(store: ReturnType<typeof createTestMemoryStore>, fingerprint: string) {
-	return store.startExtractionRun({
+function claimJob(store: ReturnType<typeof createTestMemoryStore>, fingerprint: string, entryId = "entry-1") {
+	return store.claimExtractionJob({
 		sessionId: "session-1",
-		sourceEntryId: "entry-1",
-		turnFingerprint: fingerprint,
-		gateScore: 2,
-		gateReasons: ["baseline"],
-		status: "running",
-	});
+		branchId: "main",
+		startEntryId: entryId,
+		endEntryId: entryId,
+		startSequence: Number(entryId.split("-").at(-1)) || 0,
+		endSequence: Number(entryId.split("-").at(-1)) || 0,
+		mode: "manual-review",
+		contentFingerprint: fingerprint,
+		pipelineVersion: "memory-v2",
+	}).job;
 }
 
 test("fresh stores migrate to the latest schema", (t) => {
@@ -50,11 +53,11 @@ test("keywords are synchronized into full-text search", (t) => {
 	assert.deepEqual(store.searchFts('"pnpm"').map((match) => match.memoryId), [memory.id]);
 });
 
-test("duplicate extraction fingerprints are ignored", (t) => {
+test("duplicate typed extraction identities reuse one Job", (t) => {
 	const store = createTestMemoryStore();
 	t.after(() => store.close());
-	assert.ok(startRun(store, "fingerprint-1"));
-	assert.equal(startRun(store, "fingerprint-1"), undefined);
+	const first = claimJob(store, "fingerprint-1");
+	assert.equal(claimJob(store, "fingerprint-1").id, first.id);
 });
 
 test("schema v7 extraction APIs share the MemoryStore database", (t) => {
@@ -99,10 +102,9 @@ test("project MemoryStore delegates reversible Capsule persistence on the same d
 test("accepting a project candidate creates active memory and closes the candidate", (t) => {
 	const store = createTestMemoryStore();
 	t.after(() => store.close());
-	const run = startRun(store, "fingerprint-1");
-	assert.ok(run);
+	const job = claimJob(store, "fingerprint-1");
 	const fingerprint = candidateFingerprint("project", "technical_constraint", "Use pnpm");
-	const [candidate] = store.insertMemoryCandidates(run.id, [{
+	const [candidate] = store.insertJobMemoryCandidates(job.id, [{
 		proposedType: "technical_constraint",
 		proposedScope: "project",
 		proposedAction: "create",
@@ -124,10 +126,8 @@ test("accepting a project candidate creates active memory and closes the candida
 test("repeated candidate evidence becomes an occurrence on one pending candidate", (t) => {
 	const store = createTestMemoryStore();
 	t.after(() => store.close());
-	const firstRun = startRun(store, "fingerprint-1");
-	const secondRun = startRun(store, "fingerprint-2");
-	assert.ok(firstRun);
-	assert.ok(secondRun);
+	const firstJob = claimJob(store, "fingerprint-1", "entry-1");
+	const secondJob = claimJob(store, "fingerprint-2", "entry-2");
 	const normalizedFingerprint = candidateFingerprint("project", "workflow", "Run pnpm test");
 	const base = {
 		proposedType: "workflow" as const,
@@ -141,8 +141,8 @@ test("repeated candidate evidence becomes an occurrence on one pending candidate
 		sourceExcerpt: "Run pnpm test",
 		expiresAt: "2026-08-29T00:00:00.000Z",
 	};
-	store.insertMemoryCandidates(firstRun.id, [{ ...base, sourceEntryId: "entry-1" }]);
-	store.insertMemoryCandidates(secondRun.id, [{ ...base, sourceEntryId: "entry-2" }]);
+	store.insertJobMemoryCandidates(firstJob.id, [{ ...base, sourceEntryId: "entry-1" }]);
+	store.insertJobMemoryCandidates(secondJob.id, [{ ...base, sourceEntryId: "entry-2" }]);
 	const pending = store.listPendingCandidates();
 	assert.equal(pending.length, 1);
 	assert.deepEqual(pending[0].occurrences.map((item) => item.sourceEntryId), ["entry-2", "entry-1"]);

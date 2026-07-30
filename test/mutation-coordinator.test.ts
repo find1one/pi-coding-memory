@@ -269,8 +269,43 @@ test("a confirmed Memory LLM proposal creates a Candidate and never Active Memor
 	assert.equal(result.status, "committed");
 	assert.equal(project.listMemories().length, 0);
 	assert.equal(project.listPendingCandidates().length, 1);
-	assert.equal(project.listPendingCandidates()[0].content, "LLM preference");
-	assert.equal(project.listPendingCandidates()[0].sourceExcerpt, "Explicit management proposal");
+	const candidate = project.listPendingCandidates()[0];
+	assert.equal(candidate.content, "LLM preference");
+	assert.equal(candidate.sourceExcerpt, "Explicit management proposal");
+	assert.equal(candidate.extractionRunId, undefined);
+	assert.ok(candidate.extractionJobId);
+	const job = project.getExtractionJob(candidate.extractionJobId);
+	assert.equal(job?.status, "committed");
+	assert.equal(job?.mode, "manual-review");
+	assert.equal(job?.pipelineVersion, "memory-management-v1");
+	assert.deepEqual(project.listExtractionAttempts(job!.id), []);
+	assert.deepEqual(project.getExtractionProgress("manager-session", "memory-management"), undefined);
+	assert.deepEqual(project.listExtractionOperations(job!.id).map((operation) => ({
+		type: operation.operationType,
+		result: operation.resultKind,
+		artifactId: operation.artifactId,
+	})), [{ type: "create", result: "candidate", artifactId: candidate.id }]);
+	assert.equal(project.getLatestExtractionRun(), undefined);
+});
+
+test("managed Candidate operation replay is idempotent and conflicting reuse fails closed", (t) => {
+	const { project } = coordinatorFixture();
+	t.after(() => project.close());
+	const input = {
+		operationId: "managed-replay-1",
+		proposedType: "workflow" as const,
+		proposedScope: "project" as const,
+		content: "Replay-safe proposal",
+		rationale: "Explicit durable workflow",
+		source: { sessionId: "manager-session", entryId: "manager-entry" },
+	};
+	const first = project.createManagedMemoryCandidate(input);
+	const replay = project.createManagedMemoryCandidate(input);
+	assert.equal(replay.id, first.id);
+	assert.equal(project.listPendingCandidates().length, 1);
+	assert.equal(project.listExtractionOperations().filter((operation) => operation.operationId === input.operationId).length, 1);
+	assert.throws(() => project.createManagedMemoryCandidate({ ...input, content: "Conflicting proposal" }), /constraint|conflict/iu);
+	assert.equal(project.listPendingCandidates().length, 1);
 });
 
 test("single global mutations stay atomic in the global store and require strong confirmation", async (t) => {

@@ -2,8 +2,6 @@ import { redactLikelySecrets } from "./candidate-consolidator.ts";
 import type {
 	AddMemoryCandidateInput,
 	AddMemoryInput,
-	ExtractionRun,
-	FinishExtractionRunInput,
 	FtsMatch,
 	InjectionAuditInput,
 	MemoryCandidate,
@@ -12,7 +10,6 @@ import type {
 	MemoryScope,
 	MemoryStatus,
 	MemoryStore,
-	StartExtractionRunInput,
 } from "./memory-store.ts";
 import type { ExtractionProgress } from "./domain/extraction-progress.ts";
 import type { ExtractionJobIdentity, ExtractionOperationCommit } from "./storage/extraction-store.ts";
@@ -135,34 +132,6 @@ export class ScopedMemoryStore {
 
 	setKeywords(scope: MemoryScope, id: string, keywords: string[]): MemoryRecord {
 		return this.storeFor(scope).setKeywords(id, keywords);
-	}
-
-	startExtractionRun(input: StartExtractionRunInput): ExtractionRun | undefined {
-		return this.project.startExtractionRun(input);
-	}
-
-	finishExtractionRun(id: string, input: FinishExtractionRunInput): ExtractionRun {
-		return this.project.finishExtractionRun(id, input);
-	}
-
-	hasExtractionFingerprint(fingerprint: string): boolean {
-		return this.project.hasExtractionFingerprint(fingerprint);
-	}
-
-	getLatestExtractionRun(): ExtractionRun | undefined {
-		return this.project.getLatestExtractionRun();
-	}
-
-	getExtractionRunByFingerprint(fingerprint: string): ExtractionRun | undefined {
-		return this.project.getExtractionRunByFingerprint(fingerprint);
-	}
-
-	restartExtractionRun(id: string, input: StartExtractionRunInput): ExtractionRun {
-		return this.project.restartExtractionRun(id, input);
-	}
-
-	insertMemoryCandidates(extractionRunId: string, inputs: AddMemoryCandidateInput[]): MemoryCandidate[] {
-		return this.project.insertMemoryCandidates(extractionRunId, inputs);
 	}
 
 	insertJobMemoryCandidates(extractionJobId: string, inputs: AddMemoryCandidateInput[]): MemoryCandidate[] {

@@ -179,3 +179,63 @@ test("committed operations replay exactly once and conflicting replay fails", (t
 		operations: [{ ...op, proposalFingerprint: "conflict" }],
 	}), /Conflicting/u);
 });
+
+test("prepared typed operations commit atomically without an LLM Attempt or cursor progress", (t) => {
+	for (const step of ["operations", "effects", "job"] as const) {
+		const { db, store } = fixture();
+		db.exec("CREATE TABLE prepared_effect_probe (value TEXT NOT NULL)");
+		const preparedIdentity = {
+			...identity,
+			mode: "manual-review" as const,
+			contentFingerprint: `prepared-${step}`,
+			pipelineVersion: "memory-management-v1",
+		};
+		const preparedOperation = { ...operation(`prepared-${step}`), resultKind: "candidate" as const };
+		assert.throws(() => store.commitPreparedJob({
+			identity: preparedIdentity,
+			normalizedProposals: [{ action: "create", content: "Prepared Candidate" }],
+			operations: [preparedOperation],
+			applyEffects: () => { db.prepare("INSERT INTO prepared_effect_probe (value) VALUES ('candidate')").run(); },
+			beforeCommitStep: (current) => { if (current === step) throw new Error(`prepared-fault-${step}`); },
+		}), new RegExp(`prepared-fault-${step}`, "u"));
+		assert.equal(store.getJobByKey(buildExtractionKey(preparedIdentity)), undefined);
+		assert.equal(store.getProgress("session-1", "branch-1"), undefined);
+		assert.equal((db.prepare("SELECT COUNT(*) AS count FROM extraction_attempts").get() as { count: number }).count, 0);
+		assert.equal((db.prepare("SELECT COUNT(*) AS count FROM memory_operations").get() as { count: number }).count, 0);
+		assert.equal((db.prepare("SELECT COUNT(*) AS count FROM prepared_effect_probe").get() as { count: number }).count, 0);
+		db.close();
+	}
+
+	const { db, store } = fixture();
+	t.after(() => db.close());
+	const preparedIdentity = {
+		...identity,
+		mode: "manual-review" as const,
+		contentFingerprint: "prepared-success",
+		pipelineVersion: "memory-management-v1",
+	};
+	const preparedOperation = { ...operation("prepared-success"), resultKind: "candidate" as const };
+	const committed = store.commitPreparedJob({
+		identity: preparedIdentity,
+		normalizedProposals: [{ action: "create", content: "Prepared Candidate" }],
+		operations: [preparedOperation],
+	});
+	assert.equal(committed.status, "committed");
+	assert.deepEqual(store.listAttempts(committed.id), []);
+	assert.equal(store.getProgress("session-1", "branch-1"), undefined);
+	assert.equal(store.commitPreparedJob({
+		identity: preparedIdentity,
+		normalizedProposals: [{ action: "create", content: "Prepared Candidate" }],
+		operations: [preparedOperation],
+	}).id, committed.id);
+	assert.throws(() => store.commitPreparedJob({
+		identity: preparedIdentity,
+		normalizedProposals: [{ action: "create", content: "Prepared Candidate" }],
+		operations: [{ ...preparedOperation, proposalFingerprint: "conflict" }],
+	}), /Conflicting/u);
+	assert.throws(() => store.commitPreparedJob({
+		identity: preparedIdentity,
+		normalizedProposals: [{ action: "create", content: "Conflicting Candidate" }],
+		operations: [preparedOperation],
+	}), /Conflicting prepared/u);
+});

@@ -74,7 +74,6 @@ const candidate: MemoryCandidate = {
 	createdAt: "2026-07-29T09:30:00.000Z",
 	updatedAt: "2026-07-29T10:01:00.000Z",
 	expiresAt: "2026-08-05T10:01:00.000Z",
-	generationMode: "manual",
 	occurrences: [],
 };
 

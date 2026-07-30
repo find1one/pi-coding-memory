@@ -185,6 +185,7 @@ export class ExtractionStore {
 	}
 
 	private transaction<T>(operation: () => T): T {
+		if (this.db.isTransaction) return operation();
 		this.db.exec("BEGIN IMMEDIATE");
 		try {
 			const result = operation();
@@ -496,7 +497,7 @@ export class ExtractionStore {
 
 	private commitGeneratedWithinTransaction(input: {
 		jobId: string;
-		progress: ExtractionProgress;
+		progress?: ExtractionProgress;
 		operations: readonly ExtractionOperationCommit[];
 		applyEffects?: () => void;
 		beforeCommitStep?: (step: "operations" | "effects" | "progress" | "job") => void;
@@ -518,8 +519,10 @@ export class ExtractionStore {
 		input.beforeCommitStep?.("operations");
 		input.applyEffects?.();
 		input.beforeCommitStep?.("effects");
-		this.putProgressWithinTransaction(input.progress);
-		input.beforeCommitStep?.("progress");
+		if (input.progress) {
+			this.putProgressWithinTransaction(input.progress);
+			input.beforeCommitStep?.("progress");
+		}
 		input.beforeCommitStep?.("job");
 		const result = this.db.prepare(`
 			UPDATE extraction_jobs SET status = 'committed', committed_at = ?, updated_at = ?
@@ -547,6 +550,41 @@ export class ExtractionStore {
 		}
 		if (current.status !== "generated") throw new Error(`Generated Extraction Job not found: ${input.jobId}`);
 		return this.transaction(() => this.commitGeneratedWithinTransaction(input));
+	}
+
+	commitPreparedJob(input: {
+		identity: ExtractionJobIdentity;
+		normalizedProposals: readonly unknown[];
+		operations: readonly ExtractionOperationCommit[];
+		applyEffects?: (jobId: string) => void;
+		beforeCommitStep?: (step: "operations" | "effects" | "job") => void;
+	}): ExtractionJob {
+		const proposals = jsonSafeArray(input.normalizedProposals);
+		return this.transaction(() => {
+			const claimed = this.claimJob(input.identity).job;
+			if (claimed.status === "committed") {
+				if (JSON.stringify(claimed.normalizedProposals ?? []) !== proposals) {
+					throw new Error(`Conflicting prepared Extraction proposal replay: ${claimed.id}`);
+				}
+				this.assertCommittedReplay(claimed.id, input.operations);
+				return claimed;
+			}
+			if (claimed.status !== "pending") throw new Error(`Pending prepared Extraction Job not found: ${claimed.id}`);
+			const timestamp = this.now().toISOString();
+			const generated = this.db.prepare(`
+				UPDATE extraction_jobs SET status = 'generated', normalized_proposals_json = ?,
+					generated_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'
+			`).run(proposals, timestamp, timestamp, claimed.id);
+			if (generated.changes !== 1) throw new Error(`Pending prepared Extraction Job changed: ${claimed.id}`);
+			return this.commitGeneratedWithinTransaction({
+				jobId: claimed.id,
+				operations: input.operations,
+				applyEffects: () => input.applyEffects?.(claimed.id),
+				beforeCommitStep: (step) => {
+					if (step !== "progress") input.beforeCommitStep?.(step);
+				},
+			});
+		});
 	}
 
 	commitConfirmedSkip(input: { identity: ConfirmedSkipIdentity; progress: ExtractionProgress }): ExtractionJob {

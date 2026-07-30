@@ -33,6 +33,9 @@ test("the release smoke matrix remains backed by executable product-flow cases",
 
 test("public help describes the current safe workflow without secret or raw-output language", () => {
 	const help = memoryHelpText();
-	for (const expected of ["五回合", "候选", "capsule", "待确认"]) assert.match(help, new RegExp(expected, "iu"));
+	for (const expected of ["五回合", "Capsule 前置", "手动指定", "Cursor", "Skip", "Active", "Candidate", "Emergency", "ChangeSet", "原始 Session"]) {
+		assert.match(help, new RegExp(expected, "iu"));
+	}
+	assert.doesNotMatch(help, /每次回答.*提取|回答 Sidecar|隐藏后缀|每回答 fallback/iu);
 	assert.doesNotMatch(help, /sk-[A-Za-z0-9]|Bearer [A-Za-z0-9]|raw management chat|raw LLM response/u);
 });

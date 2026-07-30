@@ -337,9 +337,6 @@ export function buildCandidateSnapshot(candidate: MemoryCandidate): ArtifactSnap
 		updatedAt: candidate.updatedAt,
 		expiresAt: candidate.expiresAt,
 		acceptedMemoryId: candidate.acceptedMemoryId ?? null,
-		generationMode: candidate.generationMode,
-		sourceResponseTimestamp: candidate.sourceResponseTimestamp ?? null,
-		sourceResponseFingerprint: candidate.sourceResponseFingerprint ?? null,
 		occurrences: [...candidate.occurrences]
 			.sort((left, right) => left.id.localeCompare(right.id))
 			.map((occurrence) => ({ ...occurrence })),

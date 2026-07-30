@@ -47,11 +47,12 @@ function fixture(size: number) {
 
 function medianDuration(operation: () => void): number {
 	const samples: number[] = [];
-	operation();
-	for (let sample = 0; sample < 5; sample += 1) {
+	for (let warmup = 0; warmup < 2; warmup += 1) operation();
+	const repetitions = 3;
+	for (let sample = 0; sample < 7; sample += 1) {
 		const started = performance.now();
-		operation();
-		samples.push(performance.now() - started);
+		for (let repetition = 0; repetition < repetitions; repetition += 1) operation();
+		samples.push((performance.now() - started) / repetitions);
 	}
 	return samples.sort((left, right) => left - right)[Math.floor(samples.length / 2)]!;
 }

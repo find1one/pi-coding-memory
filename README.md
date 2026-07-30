@@ -1,6 +1,6 @@
-# Pi Coding Memory
+# Pi Memory Management System
 
-Evidence-backed long-term memory extension for [Pi](https://github.com/earendil-works/pi). It batches five real user turns through one recoverable extraction pipeline, automatically activates only low-risk project memories, keeps ambiguous or high-impact changes as reviewable Candidates, recalls relevant context, and provides the `/memory` manager.
+Evidence-backed long-term memory and reversible context management for [Pi](https://github.com/earendil-works/pi). It batches five real user turns through one recoverable Extraction pipeline, automatically activates only low-risk project memories, keeps ambiguous or high-impact changes as reviewable Candidates, composes Normal or explicitly authorized Emergency Capsules, and provides a conversational `/memory` manager backed by typed ChangeSets.
 
 ## Install
 
@@ -34,9 +34,13 @@ Trust the project when Pi asks; project-local resources run only after trust is 
 
 ## Use
 
-Inside Pi, run `/memory` to inspect workflow progress and diagnostics, review Candidates, save memories, search, filter, and control five-turn automatic extraction. Use `/memory extract current`, `recent <count>`, `all`, or `range <start> <end>` for manual review; manual mutations always become Candidates. A selected range cannot jump the extraction cursor silently: Pi asks whether to organize the preceding gap, explicitly Skip it with a content-free audit, or cancel.
+Inside Pi, run `/memory` to inspect the extraction Cursor and diagnostics, review Candidates, save memories, search, filter, chat with Memory Assistant, and control five-turn automatic extraction. Extraction runs only after five complete real user turns, as a Capsule prerequisite, or for a user-selected manual range. Manual results always become Candidates. A selected range cannot jump the Cursor silently: Pi asks whether to organize the preceding gap, explicitly Skip it with a content-free audit, or cancel.
 
-There is no per-answer Sidecar. Ordinary assistant text is never rewritten or parsed as a memory protocol. Project data is stored at `.pi/memory/memory.sqlite3`; global data is stored at `~/.pi/agent/memory/memory.sqlite3`.
+Only Active Memory participates in retrieval. Low-risk, well-supported project constraints, decisions, workflows, and failures may become Active automatically; global, conflicting, ambiguous, low-confidence, superseding, and manually extracted changes stay Candidate until reviewed. Memory Assistant cannot issue SQL or mutate the Cursor: it proposes typed operations, shows a ChangeSet preview, requires confirmation, and rejects stale previews.
+
+Normal Capsules cover only a safe consecutive range through the Cursor. If the next request would still cross the hard context threshold, Pi can ask once for an Emergency Capsule; rejection stops the operation, approval does not advance the Cursor. Capsule composition is reversible and never rewrites the raw Session.
+
+There is no per-answer Sidecar. Ordinary assistant text is never rewritten or parsed as a memory protocol. Project data is stored at `.pi/memory/memory.sqlite3`; global data is stored at `~/.pi/agent/memory/memory.sqlite3`. Stop Pi before copying a database and copy the SQLite database together with any `-wal` and `-shm` files; restore the same set while Pi is stopped. Secret detection is defense in depth, so credentials do not belong in Sessions or Memory.
 
 ## Development
 

@@ -1,7 +1,7 @@
 {
   "name": "pi-coding-memory",
   "version": "0.1.0",
-  "description": "Review-first long-term memory extension for Pi",
+  "description": "Evidence-backed memory management and reversible context for Pi",
   "type": "module",
   "license": "MIT",
   "files": [

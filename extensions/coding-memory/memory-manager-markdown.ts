@@ -259,14 +259,14 @@ export function candidateReviewMarkdown(
 		`- **类型：** ${candidate.proposedType}`,
 		`- **置信度：** ${Math.round(candidate.confidence * 100)}%`,
 		`- **建议原因：** ${escapeMemoryMarkdown(candidate.rationale || "未提供")}`,
-		`- **来源时间：** ${new Date(candidate.sourceResponseTimestamp ?? candidate.createdAt).toLocaleString()}`,
+		`- **来源时间：** ${new Date(candidate.createdAt).toLocaleString()}`,
 		"",
 		`## 来源 · ${candidate.occurrences?.length || 1} 次`,
 		"",
 	];
 	for (const occurrence of candidate.occurrences?.slice(0, 5) ?? []) {
 		lines.push(
-			`### ${new Date(occurrence.sourceResponseTimestamp ?? occurrence.createdAt).toLocaleString()}`,
+			`### ${new Date(occurrence.createdAt).toLocaleString()}`,
 			"",
 			occurrence.sourceExcerpt.split("\n").slice(0, 4).join("\n"),
 			"",
@@ -298,7 +298,7 @@ export function queuedCandidateReviewMarkdown(
 		"",
 		`- **建议范围：** ${memoryScopeLabel(candidate.proposedScope)}`,
 		`- **建议原因：** ${escapeMemoryMarkdown(candidate.rationale || "未提供")}`,
-		`- **来源时间：** ${new Date(candidate.sourceResponseTimestamp ?? candidate.createdAt).toLocaleString()}`,
+		`- **来源时间：** ${new Date(candidate.createdAt).toLocaleString()}`,
 		"",
 	];
 	for (const [index, action] of actions.entries())
@@ -353,7 +353,7 @@ export function extractionDiagnosticMarkdown(diagnostics?: MemoryWorkflowDiagnos
 			"# Memory Workflow 诊断",
 			"",
 			`- **Scheduler：** ${diagnostics.scheduler?.state ?? "unknown"} · ${diagnostics.scheduler?.tasks.length ?? 0} Task`,
-			`- **Fallback：** ${diagnostics.fallback?.code ?? "无"}`,
+			`- **Workflow 阻塞原因：** ${diagnostics.fallback?.code ?? "无"}`,
 			`- **Capsule 异常：** ${diagnostics.capsules?.length ?? 0}`,
 			...(diagnostics.capsules ?? []).map((capsule) => `  - ${capsule.id} · ${capsule.status} · ${capsule.memoryCoverage}`),
 		].join("\n");
@@ -369,7 +369,7 @@ export function extractionDiagnosticMarkdown(diagnostics?: MemoryWorkflowDiagnos
 		`- **Attempt：** ${attempts.length}${latestAttempt ? ` · 最近 ${latestAttempt.status}` : " · 无 LLM 调用"}`,
 		`- **Cursor：** ${progress?.processedThroughEntryId ?? "尚未推进"}`,
 		`- **Scheduler：** ${diagnostics.scheduler?.state ?? "unknown"} · ${diagnostics.scheduler?.tasks.length ?? 0} Task`,
-		`- **Fallback：** ${diagnostics.fallback?.code ?? "无"}`,
+		`- **Workflow 阻塞原因：** ${diagnostics.fallback?.code ?? "无"}`,
 		`- **Capsule 异常：** ${diagnostics.capsules?.length ?? 0}`,
 		`- **时间：** ${new Date(job.committedAt ?? job.generatedAt ?? job.updatedAt).toLocaleString()}`,
 		"",

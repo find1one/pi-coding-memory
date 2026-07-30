@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -48,8 +48,6 @@ export type MemoryStatus = (typeof MEMORY_STATUSES)[number];
 export type MemoryScope = "project" | "global";
 export type CandidateAction = "create" | "reinforce" | "supersede";
 export type ExtractionRunStatus = "gated" | "skipped" | "running" | "completed" | "failed" | "cancelled";
-export type MemoryGenerationMode = "manual" | "inline";
-export type CaptureRunStatus = "completed" | "missing" | "invalid" | "truncated";
 
 export interface MemoryRecord {
 	id: string;
@@ -148,9 +146,6 @@ export interface MemoryCandidate {
 	updatedAt: string;
 	expiresAt: string;
 	acceptedMemoryId?: string;
-	generationMode: MemoryGenerationMode;
-	sourceResponseTimestamp?: number;
-	sourceResponseFingerprint?: string;
 	occurrences: MemoryCandidateOccurrence[];
 }
 
@@ -162,8 +157,6 @@ export interface MemoryCandidateOccurrence {
 	sourceSessionId: string;
 	sourceEntryId?: string;
 	sourceExcerpt: string;
-	sourceResponseTimestamp?: number;
-	sourceResponseFingerprint?: string;
 	createdAt: string;
 	expiresAt: string;
 }
@@ -249,9 +242,6 @@ export interface AddMemoryCandidateInput {
 	relatedMemoryId?: string;
 	similarity?: number;
 	expiresAt: string;
-	generationMode?: MemoryGenerationMode;
-	sourceResponseTimestamp?: number;
-	sourceResponseFingerprint?: string;
 }
 
 export interface AddManagedMemoryCandidateInput {
@@ -279,34 +269,6 @@ export interface ExtractionRun {
 	errorMessage?: string;
 	createdAt: string;
 	completedAt?: string;
-	generationMode: MemoryGenerationMode;
-	captureStatus?: CaptureRunStatus;
-	sourceResponseTimestamp?: number;
-	sourceResponseFingerprint?: string;
-}
-
-export interface StartExtractionRunInput {
-	sessionId: string;
-	sourceEntryId?: string;
-	turnFingerprint: string;
-	gateScore: number;
-	gateReasons: string[];
-	status: Extract<ExtractionRunStatus, "gated" | "running" | "skipped">;
-	modelProvider?: string;
-	modelId?: string;
-	inputCharacters?: number;
-	errorMessage?: string;
-	generationMode?: MemoryGenerationMode;
-	captureStatus?: CaptureRunStatus;
-	sourceResponseTimestamp?: number;
-	sourceResponseFingerprint?: string;
-}
-
-export interface FinishExtractionRunInput {
-	status: Extract<ExtractionRunStatus, "completed" | "failed" | "cancelled" | "skipped">;
-	outputCharacters?: number;
-	candidateCount?: number;
-	errorMessage?: string;
 }
 
 interface MemoryRow {
@@ -356,7 +318,7 @@ interface MemoryCandidateRow {
 	updated_at: string;
 	expires_at: string;
 	accepted_memory_id: string | null;
-	generation_mode: MemoryGenerationMode;
+	generation_mode: "manual" | "inline";
 	source_response_timestamp: number | null;
 	source_response_fingerprint: string | null;
 }
@@ -377,8 +339,8 @@ interface ExtractionRunRow {
 	error_message: string | null;
 	created_at: string;
 	completed_at: string | null;
-	generation_mode: MemoryGenerationMode;
-	capture_status: CaptureRunStatus | null;
+	generation_mode: "manual" | "inline";
+	capture_status: "completed" | "missing" | "invalid" | "truncated" | null;
 	source_response_timestamp: number | null;
 	source_response_fingerprint: string | null;
 }
@@ -945,9 +907,6 @@ export class MemoryStore {
 			updatedAt: row.updated_at,
 			expiresAt: row.expires_at,
 			acceptedMemoryId: row.accepted_memory_id ?? undefined,
-			generationMode: row.generation_mode,
-			sourceResponseTimestamp: row.source_response_timestamp ?? undefined,
-			sourceResponseFingerprint: row.source_response_fingerprint ?? undefined,
 			occurrences: occurrenceRows.map((occurrence) => ({
 				id: occurrence.id,
 				candidateId: occurrence.candidate_id,
@@ -956,8 +915,6 @@ export class MemoryStore {
 				sourceSessionId: occurrence.source_session_id,
 				sourceEntryId: occurrence.source_entry_id ?? undefined,
 				sourceExcerpt: occurrence.source_excerpt,
-				sourceResponseTimestamp: occurrence.source_response_timestamp ?? undefined,
-				sourceResponseFingerprint: occurrence.source_response_fingerprint ?? undefined,
 				createdAt: occurrence.created_at,
 				expiresAt: occurrence.expires_at,
 			})),
@@ -988,10 +945,6 @@ export class MemoryStore {
 			errorMessage: row.error_message ?? undefined,
 			createdAt: row.created_at,
 			completedAt: row.completed_at ?? undefined,
-			generationMode: row.generation_mode,
-			captureStatus: row.capture_status ?? undefined,
-			sourceResponseTimestamp: row.source_response_timestamp ?? undefined,
-			sourceResponseFingerprint: row.source_response_fingerprint ?? undefined,
 		};
 	}
 
@@ -1236,41 +1189,7 @@ export class MemoryStore {
 		}));
 	}
 
-	startExtractionRun(input: StartExtractionRunInput): ExtractionRun | undefined {
-		const timestamp = this.now().toISOString();
-		const id = this.createId("ext");
-		const result = this.db
-			.prepare(`
-				INSERT OR IGNORE INTO memory_extraction_runs (
-					id, session_id, source_entry_id, turn_fingerprint, gate_score, gate_reasons_json,
-					status, model_provider, model_id, input_characters, error_message, created_at,
-					completed_at, generation_mode, capture_status, source_response_timestamp,
-					source_response_fingerprint
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`)
-			.run(
-				id,
-				input.sessionId,
-				input.sourceEntryId ?? null,
-				input.turnFingerprint,
-				input.gateScore,
-				JSON.stringify(input.gateReasons),
-				input.status,
-				input.modelProvider ?? null,
-				input.modelId ?? null,
-				input.inputCharacters ?? 0,
-				input.errorMessage ?? null,
-				timestamp,
-				input.status === "skipped" ? timestamp : null,
-				input.generationMode ?? "manual",
-				input.captureStatus ?? null,
-				input.sourceResponseTimestamp ?? null,
-				input.sourceResponseFingerprint ?? null,
-			);
-		if (result.changes === 0) return undefined;
-		return this.getExtractionRun(id);
-	}
-
+	/** @deprecated Read-only compatibility for migration and audit of schema v1-v6 data. */
 	getExtractionRun(id: string): ExtractionRun | undefined {
 		const row = this.db.prepare("SELECT * FROM memory_extraction_runs WHERE id = ?").get(id) as
 			| ExtractionRunRow
@@ -1278,6 +1197,7 @@ export class MemoryStore {
 		return row ? this.toExtractionRun(row) : undefined;
 	}
 
+	/** @deprecated Read-only compatibility for migration and audit of schema v1-v6 data. */
 	getLatestExtractionRun(): ExtractionRun | undefined {
 		const row = this.db
 			.prepare("SELECT * FROM memory_extraction_runs ORDER BY created_at DESC, id DESC LIMIT 1")
@@ -1285,78 +1205,17 @@ export class MemoryStore {
 		return row ? this.toExtractionRun(row) : undefined;
 	}
 
-	getExtractionRunByFingerprint(fingerprint: string): ExtractionRun | undefined {
-		const row = this.db.prepare("SELECT * FROM memory_extraction_runs WHERE turn_fingerprint = ?").get(fingerprint) as
-			| ExtractionRunRow
-			| undefined;
-		return row ? this.toExtractionRun(row) : undefined;
-	}
-
-	hasExtractionFingerprint(fingerprint: string): boolean {
-		return Boolean(this.getExtractionRunByFingerprint(fingerprint));
-	}
-
-	restartExtractionRun(id: string, input: StartExtractionRunInput): ExtractionRun {
-		const previous = this.getExtractionRun(id);
-		if (!previous || (previous.status !== "failed" && previous.status !== "cancelled")) {
-			throw new Error(`Failed or cancelled extraction run not found: ${id}`);
-		}
-		this.db
-			.prepare(`
-				UPDATE memory_extraction_runs SET gate_score = ?, gate_reasons_json = ?, status = 'running',
-					model_provider = ?, model_id = ?, input_characters = ?, output_characters = 0,
-					candidate_count = 0, error_message = NULL, completed_at = NULL
-				WHERE id = ?
-			`)
-			.run(
-				input.gateScore,
-				JSON.stringify(input.gateReasons),
-				input.modelProvider ?? null,
-				input.modelId ?? null,
-				input.inputCharacters ?? 0,
-				id,
-			);
-		return this.getExtractionRun(id)!;
-	}
-
-	finishExtractionRun(id: string, input: FinishExtractionRunInput): ExtractionRun {
-		const completedAt = this.now().toISOString();
-		const result = this.db
-			.prepare(`
-				UPDATE memory_extraction_runs SET
-					status = ?, output_characters = COALESCE(?, output_characters),
-					candidate_count = COALESCE(?, candidate_count), error_message = ?, completed_at = ?
-				WHERE id = ?
-			`)
-			.run(
-				input.status,
-				input.outputCharacters ?? null,
-				input.candidateCount ?? null,
-				input.errorMessage ?? null,
-				completedAt,
-				id,
-			);
-		if (result.changes === 0) throw new Error(`Extraction run not found: ${id}`);
-		return this.getExtractionRun(id)!;
-	}
-
-	insertMemoryCandidates(extractionRunId: string, inputs: AddMemoryCandidateInput[]): MemoryCandidate[] {
-		return this.insertMemoryCandidatesForLineage({ extractionRunId }, inputs);
-	}
-
 	insertJobMemoryCandidates(extractionJobId: string, inputs: AddMemoryCandidateInput[]): MemoryCandidate[] {
 		return this.insertMemoryCandidatesForLineage({ extractionJobId }, inputs);
 	}
 
 	private insertMemoryCandidatesForLineage(
-		lineage: { extractionRunId: string; extractionJobId?: never } | { extractionRunId?: never; extractionJobId: string },
+		lineage: { extractionJobId: string },
 		inputs: AddMemoryCandidateInput[],
+		candidateIds?: readonly string[],
 	): MemoryCandidate[] {
 		const inserted = this.withTransaction(() => {
-			if (lineage.extractionRunId && !this.getExtractionRun(lineage.extractionRunId)) {
-				throw new Error(`Extraction run not found: ${lineage.extractionRunId}`);
-			}
-			if (lineage.extractionJobId && !this.getExtractionJob(lineage.extractionJobId)) {
+			if (!this.getExtractionJob(lineage.extractionJobId)) {
 				throw new Error(`Extraction Job not found: ${lineage.extractionJobId}`);
 			}
 			const insert = this.db.prepare(`
@@ -1374,7 +1233,7 @@ export class MemoryStore {
 					source_response_timestamp, source_response_fingerprint, created_at, expires_at
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`);
-			for (const input of inputs) {
+			for (const [inputIndex, input] of inputs.entries()) {
 				if (input.proposedAction === "reinforce" && input.proposedScope === this.scope) {
 					const target = input.targetMemoryId ? this.getMemory(input.targetMemoryId) : undefined;
 					if (!target || target.status !== "active" || target.scope !== this.scope) {
@@ -1388,7 +1247,7 @@ export class MemoryStore {
 				const existing = this.db
 					.prepare("SELECT * FROM memory_candidates WHERE normalized_fingerprint = ? AND status = 'pending'")
 					.get(input.normalizedFingerprint) as MemoryCandidateRow | undefined;
-				const id = existing?.id ?? this.createId("cand");
+				const id = existing?.id ?? candidateIds?.[inputIndex] ?? this.createId("cand");
 				if (existing) {
 					this.db
 						.prepare(`
@@ -1398,7 +1257,7 @@ export class MemoryStore {
 							source_response_timestamp = ?, source_response_fingerprint = ? WHERE id = ?
 					`)
 						.run(
-							lineage.extractionRunId ?? null,
+							null,
 							lineage.extractionJobId ?? null,
 							input.confidence,
 							input.rationale,
@@ -1409,15 +1268,15 @@ export class MemoryStore {
 							input.similarity ?? null,
 							timestamp,
 							input.expiresAt,
-							input.generationMode ?? "manual",
-							input.sourceResponseTimestamp ?? null,
-							input.sourceResponseFingerprint ?? null,
+							"manual",
+							null,
+							null,
 							id,
 						);
 				} else {
 					insert.run(
 						id,
-						lineage.extractionRunId ?? null,
+						null,
 						lineage.extractionJobId ?? null,
 						input.proposedType,
 						input.proposedScope,
@@ -1435,21 +1294,21 @@ export class MemoryStore {
 						timestamp,
 						timestamp,
 						input.expiresAt,
-						input.generationMode ?? "manual",
-						input.sourceResponseTimestamp ?? null,
-						input.sourceResponseFingerprint ?? null,
+						"manual",
+						null,
+						null,
 					);
 				}
 				insertOccurrence.run(
 					this.createId("occ"),
 					id,
-					lineage.extractionRunId ?? null,
+					null,
 					lineage.extractionJobId ?? null,
 					input.sourceSessionId,
 					input.sourceEntryId ?? null,
 					input.sourceExcerpt,
-					input.sourceResponseTimestamp ?? null,
-					input.sourceResponseFingerprint ?? null,
+					null,
+					null,
 					timestamp,
 					input.expiresAt,
 				);
@@ -1485,40 +1344,66 @@ export class MemoryStore {
 	}
 
 	createManagedMemoryCandidate(input: AddManagedMemoryCandidateInput): MemoryCandidate {
-		return this.withTransaction(() => {
-			const content = normalizeContent(input.content);
-			const fingerprint = candidateFingerprint(input.proposedScope, input.proposedType, content);
-			const existing = this.findPendingCandidateByFingerprint(fingerprint);
-			if (existing) return existing;
-			const sourceSessionId = input.source.sessionId?.trim() || "memory-management";
-			const extractionRun = this.startExtractionRun({
-				sessionId: sourceSessionId,
-				sourceEntryId: input.source.entryId,
-				turnFingerprint: `management:${input.operationId.trim()}`,
-				gateScore: 1,
-				gateReasons: ["explicit-management-proposal"],
-				status: "running",
-				generationMode: "manual",
-			});
-			if (!extractionRun) throw new Error(`Managed Candidate operation already exists: ${input.operationId}`);
-			const expiresAt = new Date(this.now().getTime() + this.getCandidateTtlDays() * 86_400_000).toISOString();
-			const candidate = this.insertMemoryCandidates(extractionRun.id, [{
-				proposedType: input.proposedType,
-				proposedScope: input.proposedScope,
-				proposedAction: "create",
-				content,
-				normalizedFingerprint: fingerprint,
-				confidence: 1,
-				rationale: input.rationale.trim(),
-				sourceSessionId,
-				sourceEntryId: input.source.entryId,
-				sourceExcerpt: "Explicit management proposal",
-				expiresAt,
-				generationMode: "manual",
-			}])[0];
-			this.finishExtractionRun(extractionRun.id, { status: "completed", candidateCount: 1 });
-			return candidate;
+		const operationId = input.operationId.trim();
+		if (!operationId) throw new TypeError("Managed Candidate operation ID must be non-empty");
+		const content = normalizeContent(input.content);
+		const rationale = input.rationale.trim();
+		if (!rationale) throw new TypeError("Managed Candidate rationale must be non-empty");
+		const fingerprint = candidateFingerprint(input.proposedScope, input.proposedType, content);
+		const existing = this.findPendingCandidateByFingerprint(fingerprint);
+		const sourceSessionId = input.source.sessionId?.trim() || "memory-management";
+		const sourceEntryId = input.source.entryId?.trim() || `management:${operationId}`;
+		const candidateId = existing?.id ?? `cand_managed_${createHash("sha256").update(operationId).digest("hex").slice(0, 32)}`;
+		const proposal = {
+			action: "create" as const,
+			type: input.proposedType,
+			scope: input.proposedScope,
+			content,
+			rationale,
+			source: { sessionId: sourceSessionId, entryId: sourceEntryId },
+		};
+		const contentFingerprint = createHash("sha256").update(JSON.stringify({ operationId, proposal })).digest("hex");
+		const identity: ExtractionJobIdentity = {
+			sessionId: sourceSessionId,
+			branchId: "memory-management",
+			startEntryId: sourceEntryId,
+			endEntryId: sourceEntryId,
+			startSequence: 0,
+			endSequence: 0,
+			mode: "manual-review",
+			contentFingerprint,
+			pipelineVersion: "memory-management-v1",
+		};
+		const expiresAt = new Date(this.now().getTime() + this.getCandidateTtlDays() * 86_400_000).toISOString();
+		this.extractionStore.commitPreparedJob({
+			identity,
+			normalizedProposals: [proposal],
+			operations: [{
+				operationId,
+				proposalIndex: 0,
+				proposalFingerprint: fingerprint,
+				operationType: "create",
+				resultKind: "candidate",
+				artifactId: candidateId,
+				evidenceEntryIds: input.source.entryId ? Object.freeze([sourceEntryId]) : Object.freeze([]),
+			}],
+			applyEffects: (jobId) => {
+				this.insertMemoryCandidatesForLineage({ extractionJobId: jobId }, [{
+					proposedType: input.proposedType,
+					proposedScope: input.proposedScope,
+					proposedAction: "create",
+					content,
+					normalizedFingerprint: fingerprint,
+					confidence: 1,
+					rationale,
+					sourceSessionId,
+					sourceEntryId: input.source.entryId,
+					sourceExcerpt: "Explicit management proposal",
+					expiresAt,
+				}], [candidateId]);
+			},
 		});
+		return this.getMemoryCandidate(candidateId)!;
 	}
 
 	findPendingCandidateByFingerprint(fingerprint: string): MemoryCandidate | undefined {

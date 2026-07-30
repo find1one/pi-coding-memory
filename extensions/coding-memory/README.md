@@ -6,6 +6,8 @@ Coding Memory provides durable project/global memory for Pi through one evidence
 
 Automatic extraction is enabled by default for trusted projects. Nothing calls the Memory LLM for the first four unprocessed real user turns. After the fifth turn settles, the extension sends one bounded Evidence Bundle containing all five complete turns, selected tool results and relevant Active Memory.
 
+There are exactly three Extraction triggers: the five-turn periodic trigger, the barrier before a requested Capsule, and a range explicitly selected with `/memory extract`. Management chat, tool calls, retries and continuation without a new user request do not count as user turns.
+
 The Memory LLM can return only typed `create`, `reinforce`, `supersede` or `ignore` operations. Local validation and Policy then decide the result:
 
 - low-risk, well-supported project constraints, decisions, workflows and failures may become Active immediately;
@@ -29,6 +31,8 @@ Run `/memory` for the interactive manager. It shows:
 
 The manager supports search, filtering, pin/disable/supersede/move/delete actions, a shared retrieval token budget, and Candidate review. `T` toggles five-turn automatic extraction; `B` selects 2,000, 4,000 or 6,000 injected tokens.
 
+`C` opens Memory Assistant. Its conversation is isolated from the main Session and is not Extraction or Capsule input. The assistant emits only a closed set of typed operations. Mutations become immutable ChangeSets with previews, confirmation level, stale-state checks and audit; raw SQL, Cursor mutation and unrestricted Capsule mutation are unavailable.
+
 Manual extraction uses the same pipeline and always applies `manual-review` Policy:
 
 ```text
@@ -40,6 +44,12 @@ Manual extraction uses the same pipeline and always applies `manual-review` Poli
 ```
 
 When a selected range begins after the cursor, Pi offers exactly three choices: organize the preceding gap automatically, explicitly Skip it, or cancel. Skip requires confirmation, stores no conversation body, writes a content-free audit and advances only a consecutive complete-turn prefix. Non-interactive commands cannot bypass this confirmation.
+
+## Capsules and context pressure
+
+Normal Capsule generation waits for Extraction to cover the requested consecutive raw range, then stores an auditable summary and reversibly replaces only that range in the transient model context. Deactivation restores the original Entries on the next request. Capsule text is never an Extraction source.
+
+When Normal Extraction/Capsule work still cannot keep the next request below the hard context threshold, Pi may request one-time interactive authorization for an Emergency Capsule. Declining or lacking an interactive UI fails closed. An Emergency Capsule records pending Memory coverage, never advances the Cursor, and remains reviewable.
 
 ## Other commands
 
@@ -64,9 +74,11 @@ Memory types are `general`, `architecture_decision`, `technical_constraint`, `fa
 
 Active memories are restricted by project/global scope and optional Git branch. Pinned memories rank first; other memories require explicit keyword or SQLite FTS5 trigram matches. Complete records share one project-level token budget and are injected ephemerally through Pi's `context` event. Each non-empty injection creates an immutable SQLite snapshot audit and a Pi custom audit entry.
 
-Project data lives at `<project>/.pi/memory/memory.sqlite3`; global data uses the configured Pi agent directory under `memory/memory.sqlite3`. SQLite enables WAL, foreign keys and a three-second busy timeout. Existing v1–v6 databases migrate through schema v8 without inventing extraction progress.
+Project data lives at `<project>/.pi/memory/memory.sqlite3`; global data uses the configured Pi agent directory under `memory/memory.sqlite3`. SQLite enables WAL, foreign keys and a three-second busy timeout. Existing v1–v6 databases migrate through schema v10 without inventing extraction progress, typed Jobs, ChangeSets or Capsules. Historical extraction-run tables remain read-only migration/audit compatibility data; current writes use typed Job/Attempt/Operation lineage.
 
 Candidate evidence expires after seven days and the pending queue is bounded. Secret detection is defense in depth, not a guarantee: do not put credentials in conversations or memories, and decide explicitly whether `.pi/memory/` should be ignored or version-controlled.
+
+For a filesystem backup, stop Pi first and copy `memory.sqlite3` together with any `memory.sqlite3-wal` and `memory.sqlite3-shm` files. Restore the matching set only while Pi is stopped, then run `/memory` and inspect Workflow diagnostics. Jobs interrupted by shutdown are recorded and retried from raw Session Entries; retry/split is bounded, generated Jobs resume without another LLM call, and atomic commit prevents partial artifacts or Cursor movement.
 
 ## Development
 
@@ -80,4 +92,4 @@ npm test
 
 The smoke script uses a temporary project, agent directory and Session directory; it loads the extension offline, invokes `/memory help`, verifies output and exits cleanly.
 
-Current limitations: Node-only, no embeddings/vector database/remote sync, no automatic retry/split yet, and Capsule generation is introduced in later implementation stages.
+Current limitations: Node-only, no embeddings/vector database, remote sync, built-in encryption or automatic cross-device backup. Emergency authorization is deliberately one-time rather than permanent.
