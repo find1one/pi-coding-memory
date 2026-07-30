@@ -123,6 +123,140 @@ test("history maps all typed result kinds to redacted bounded immutable previews
 	assert.equal(Object.isFrozen(item.results[0]!.evidenceEntryIds), true);
 });
 
+test("history exposes exact decisions and only safe recovery proposal fields", () => {
+	const item = buildExtractionHistoryItem({
+		job: job({ normalizedProposals: [
+			{
+				action: "create", type: "project_state", scope: "project", content: "Nebula uses FastAPI",
+				evidenceEntryIds: ["entry-1"], confidence: 0.9, rationale: "state",
+			},
+			{
+				action: "create", type: "workflow", scope: "project", content: "Run tests",
+				evidenceEntryIds: ["missing"], confidence: 0.9, rationale: "invalid source",
+			},
+		] }),
+		attempts: [attempt()],
+		operations: [
+			operation(0, "ignored", { decisionCode: "project-state" }),
+			operation(1, "rejected", { decisionCode: "invalid-source" }),
+		],
+		resolveArtifact: () => undefined,
+	});
+
+	assert.deepEqual(item.results.map((result) => result.decisionCode), ["project-state", "invalid-source"]);
+	assert.deepEqual(item.results.map((result) => result.proposalFingerprint), ["proposal-0", "proposal-1"]);
+	assert.deepEqual(item.results.map((result) => result.recoverability), ["direct-candidate", "rebuild-candidate"]);
+	assert.deepEqual(item.results.map((result) => result.copyable), [true, true]);
+	assert.deepEqual(item.results[0]!.proposal, {
+		action: "create", type: "project_state", scope: "project", content: "Nebula uses FastAPI",
+		confidence: 0.9, rationale: "state",
+	});
+	assert.equal("evidenceEntryIds" in (item.results[1]!.proposal ?? {}), false);
+	assert.equal("targetMemoryId" in (item.results[1]!.proposal ?? {}), false);
+	assert.equal(Object.isFrozen(item.results[0]!.proposal), true);
+});
+
+test("history withholds secret-bearing proposals even when a stored decision code is inconsistent", () => {
+	const secret = "sk-123456789012345678901234";
+	const item = buildExtractionHistoryItem({
+		job: job({ normalizedProposals: [
+			{
+				action: "supersede", targetMemoryId: secret, content: `Replacement ${secret}`,
+				evidenceEntryIds: ["entry-0"], rationale: `because ${secret}`,
+			},
+			{
+				action: "create", type: "workflow", scope: "project", content: `Never expose ${secret}`,
+				evidenceEntryIds: ["entry-1"], confidence: 0.8, rationale: "unsafe",
+			},
+			{
+				action: "create", type: "workflow", scope: "project", content: "Safe proposal with unsafe lineage",
+				evidenceEntryIds: ["entry-2"], confidence: 0.8, rationale: "unsafe evidence id",
+			},
+		] }),
+		attempts: [attempt()],
+		operations: [
+			operation(0, "rejected", { decisionCode: "target-not-found" }),
+			operation(1, "rejected", { decisionCode: "secret-detected" }),
+			operation(2, "rejected", { decisionCode: "invalid-source", evidenceEntryIds: [secret] }),
+		],
+		resolveArtifact: () => undefined,
+	});
+
+	for (const result of item.results) {
+		assert.equal(result.proposal, undefined);
+		assert.equal(result.preview, "内容因安全检测已隐藏");
+		assert.equal(result.recoverability, "blank-candidate");
+		assert.equal(result.copyable, false);
+		assert.deepEqual(result.evidenceEntryIds, []);
+	}
+	assert.equal(JSON.stringify(item).includes(secret), false);
+	assert.equal(item.job.normalizedProposals, undefined);
+});
+
+test("confirmed Skip history is never recoverable or copyable", (t) => {
+	const project = createTestMemoryStore("project");
+	t.after(() => project.close());
+	const committed = project.commitConfirmedSkip({
+		identity: {
+			sessionId: "session-skip", branchId: "main", startEntryId: "entry-1", endEntryId: "entry-3",
+			startSequence: 1, endSequence: 3,
+		},
+		progress: {
+			sessionId: "session-skip", branchId: "main", processedThroughEntryId: "entry-3",
+			processedThroughSequence: 3, unprocessedTurnCount: 0, updatedAt: timestamp,
+		},
+	});
+	const scoped = new ScopedMemoryStore({ project });
+	const result = scoped.getExtractionHistoryItem(committed.id)?.results[0];
+
+	assert.equal(result?.decisionCode, "confirmed-skip");
+	assert.equal(result?.recoverability, "none");
+	assert.equal(result?.copyable, false);
+	assert.equal(result?.proposal, undefined);
+});
+
+test("legacy ignored complete creates still rebuild while meaningful Ignore previews remain copyable", () => {
+	const item = buildExtractionHistoryItem({
+		job: job({ normalizedProposals: [
+			{ action: "ignore", reason: "not durable", evidenceEntryIds: ["entry-0"] },
+			{ action: "create", type: "workflow", scope: "project", content: "Legacy proposal", evidenceEntryIds: ["entry-1"], confidence: 0.7, rationale: "legacy" },
+			{ action: "create", type: "project_state", scope: "project", content: "Legacy complete create", evidenceEntryIds: ["entry-2"], confidence: 0.8, rationale: "legacy state" },
+			{ action: "create", type: "workflow", scope: "project", content: "Already active", evidenceEntryIds: ["entry-3"], confidence: 1, rationale: "active" },
+		] }),
+		attempts: [attempt()],
+		operations: [
+			operation(0, "ignored"), operation(1, "rejected"), operation(2, "ignored"),
+			operation(3, "active", { artifactId: "memory-3" }),
+		],
+		resolveArtifact: () => undefined,
+	});
+
+	assert.deepEqual(item.results.map((result) => result.recoverability), [
+		"rebuild-candidate", "rebuild-candidate", "rebuild-candidate", "none",
+	]);
+	assert.deepEqual(item.results.map((result) => result.copyable), [true, true, true, false]);
+	assert.deepEqual(item.results[0]!.proposal, { action: "ignore", reason: "not durable" });
+});
+
+test("target-only rejected results never expose authority and require a blank Candidate", () => {
+	const targetMemoryId = "memory-private-target";
+	const item = buildExtractionHistoryItem({
+		job: job({ normalizedProposals: [
+			{ action: "reinforce", targetMemoryId, evidenceEntryIds: ["entry-0"] },
+		] }),
+		attempts: [attempt()],
+		operations: [operation(0, "rejected", { decisionCode: "target-not-found" })],
+		resolveArtifact: () => undefined,
+	});
+	const result = item.results[0]!;
+
+	assert.deepEqual(result.proposal, { action: "reinforce" });
+	assert.equal(result.preview, "无可显示预览");
+	assert.equal(result.recoverability, "blank-candidate");
+	assert.equal(result.copyable, false);
+	assert.equal(JSON.stringify(result).includes(targetMemoryId), false);
+});
+
 test("history derives in-progress, failed, skip, empty, and artifact outcomes", () => {
 	assert.equal(history({ job: job({ status: "running", normalizedProposals: [{ action: "create", content: "hidden" }] }), operations: [] }).outcome, "in-progress");
 	assert.equal(history({ job: job({ status: "failed", errorCategory: "timeout", errorMessage: "timed out" }), operations: [] }).outcome, "failed");
@@ -133,11 +267,21 @@ test("history derives in-progress, failed, skip, empty, and artifact outcomes", 
 
 test("history degrades malformed or missing proposals without dumping arbitrary objects", () => {
 	const item = history({
-		job: job({ normalizedProposals: [{ nested: { secret: "must-not-render" } }] }),
-		operations: [operation(0, "active", { artifactId: "memory-1" }), operation(9, "rejected")],
+		job: job({ normalizedProposals: [
+			{ nested: { secret: "must-not-render" } },
+			{ action: "delete", content: "malformed content must not render" },
+		] }),
+		operations: [
+			operation(0, "active", { artifactId: "memory-1" }),
+			operation(1, "rejected"),
+			operation(9, "rejected"),
+		],
 	});
-	assert.deepEqual(item.results.map((result) => result.preview), ["无可显示预览", "无可显示预览"]);
+	assert.deepEqual(item.results.map((result) => result.preview), ["无可显示预览", "无可显示预览", "无可显示预览"]);
+	assert.deepEqual(item.results.map((result) => result.recoverability), ["none", "blank-candidate", "blank-candidate"]);
+	assert.deepEqual(item.results.map((result) => result.copyable), [false, false, false]);
 	assert.equal(item.results.some((result) => result.preview.includes("must-not-render")), false);
+	assert.equal(item.results.some((result) => result.preview.includes("malformed content")), false);
 });
 
 test("summaries deduplicate operation IDs and completion messages distinguish empty and mixed results", () => {
@@ -179,6 +323,7 @@ test("Scoped Store builds history and resolves project, global, and missing arti
 		{ action: "create", type: "workflow", scope: "project", content: "Project artifact", evidenceEntryIds: ["entry-1"], confidence: 1, rationale: "durable" },
 		{ action: "reinforce", targetMemoryId: globalMemory.id, evidenceEntryIds: ["entry-2"], rationale: "global evidence" },
 		{ action: "create", type: "general", scope: "global", content: "Missing candidate", evidenceEntryIds: ["entry-3"], confidence: 0.8, rationale: "review" },
+		{ action: "create", type: "project_state", scope: "project", content: "Nebula uses FastAPI", evidenceEntryIds: ["entry-3"], confidence: 0.8, rationale: "state" },
 	]);
 	project.commitExtractionJob({
 		jobId: claimed.id,
@@ -190,6 +335,7 @@ test("Scoped Store builds history and resolves project, global, and missing arti
 			operation(0, "active", { operationId: "scoped-project", artifactId: projectMemory.id }),
 			operation(1, "evidence", { operationId: "scoped-global", artifactId: globalMemory.id, operationType: "reinforce" }),
 			operation(2, "candidate", { operationId: "scoped-missing", artifactId: "candidate-missing" }),
+			operation(3, "ignored", { operationId: "scoped-ignored", decisionCode: "project-state" }),
 		],
 	});
 	const scoped = new ScopedMemoryStore({ project, global });
@@ -201,8 +347,25 @@ test("Scoped Store builds history and resolves project, global, and missing arti
 	const items = scoped.listExtractionHistory();
 	assert.equal(items.length, 1);
 	assert.deepEqual(items[0]!.results.map((result) => [result.artifactScope, result.artifactAvailable]), [
-		["project", true], ["global", true], ["global", false],
+		["project", true], ["global", true], ["global", false], [undefined, false],
 	]);
+	assert.deepEqual(items[0]!.results[3], {
+		proposalIndex: 3,
+		operationId: "scoped-ignored",
+		proposalFingerprint: "proposal-3",
+		resultKind: "ignored",
+		operationType: "ignore",
+		decisionCode: "project-state",
+		proposal: {
+			action: "create", type: "project_state", scope: "project", content: "Nebula uses FastAPI",
+			confidence: 0.8, rationale: "state",
+		},
+		recoverability: "direct-candidate",
+		copyable: true,
+		artifactAvailable: false,
+		preview: "Nebula uses FastAPI",
+		evidenceEntryIds: ["entry-3"],
+	});
 	assert.equal(scoped.getExtractionHistoryItem(claimed.id)?.job.id, claimed.id);
 	assert.deepEqual({
 		project: project.listMemories().length,

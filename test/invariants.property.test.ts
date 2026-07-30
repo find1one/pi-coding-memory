@@ -3,6 +3,11 @@ import test from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { resolveNormalCapsulePolicy } from "../extensions/coding-memory/domain/capsule-policy.ts";
 import {
+	IGNORED_MEMORY_DECISION_CODES,
+	REJECTED_MEMORY_DECISION_CODES,
+	validateMemoryDecision,
+} from "../extensions/coding-memory/domain/memory-decision.ts";
+import {
 	advanceExtractionProgress,
 	createExtractionProgress,
 	reconcileExtractionProgress,
@@ -145,4 +150,26 @@ test("property failures disclose the reproducible seed and executed prefix", () 
 	const failure = propertyFailure(42, 7, [event], new Error("cursor crossed gap"));
 	assert.match(failure.message, /seed=42 step=7/u);
 	assert.match(failure.message, /"type":"gap"/u);
+});
+
+test("decision-code families are total and exclusive for every extraction result kind", () => {
+	const expectedIgnored = ["llm-ignore", "project-state", "confirmed-skip"] as const;
+	const expectedRejected = [
+		"invalid-operation", "invalid-type", "invalid-scope", "invalid-source", "target-not-found", "secret-detected",
+	] as const;
+	assert.deepEqual(IGNORED_MEMORY_DECISION_CODES, expectedIgnored);
+	assert.deepEqual(REJECTED_MEMORY_DECISION_CODES, expectedRejected);
+	const resultKinds = ["active", "candidate", "evidence", "ignored", "rejected"] as const;
+	const codes = [...expectedIgnored, ...expectedRejected] as const;
+	for (const resultKind of resultKinds) {
+		for (const decisionCode of [undefined, ...codes] as const) {
+			const valid = resultKind === "ignored"
+				? decisionCode !== undefined && expectedIgnored.includes(decisionCode as never)
+				: resultKind === "rejected"
+					? decisionCode !== undefined && expectedRejected.includes(decisionCode as never)
+					: decisionCode === undefined;
+			if (valid) assert.doesNotThrow(() => validateMemoryDecision(resultKind, decisionCode));
+			else assert.throws(() => validateMemoryDecision(resultKind, decisionCode));
+		}
+	}
 });

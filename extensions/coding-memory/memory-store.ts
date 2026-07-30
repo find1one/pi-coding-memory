@@ -3,15 +3,27 @@ import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_TOKEN_BUDGET, isMemoryTokenBudget, type MemoryTokenBudget } from "./retrieval.ts";
-import { candidateFingerprint, reinforceCandidateFingerprint } from "./candidate-consolidator.ts";
+import {
+	candidateFingerprint,
+	findLikelySecrets,
+	redactLikelySecrets,
+	reinforceCandidateFingerprint,
+} from "./candidate-consolidator.ts";
+import {
+	IGNORED_MEMORY_DECISION_CODES,
+	REJECTED_MEMORY_DECISION_CODES,
+} from "./domain/memory-decision.ts";
 import {
 	ExtractionStore,
+	type ExtractionJob,
 	type ExtractionJobIdentity,
 	type ExtractionOperationCommit,
 } from "./storage/extraction-store.ts";
 import {
 	ManagementStore,
 	type CreateMemoryChangeSetInput,
+	type MemoryChangeCreator,
+	type MemoryChangeOperation,
 	type MemoryChangeSetStatus,
 	type TransitionMemoryChangeSetInput,
 } from "./storage/management-store.ts";
@@ -24,6 +36,7 @@ import {
 } from "./storage/capsule-store.ts";
 import {
 	LATEST_MEMORY_SCHEMA_VERSION,
+	migrateToVersionEleven,
 	migrateToVersionEight,
 	migrateToVersionNine,
 	migrateToVersionTen,
@@ -70,6 +83,13 @@ export interface MemoryRecord {
 export interface MemorySource {
 	sessionId?: string;
 	entryId?: string;
+}
+
+export interface TrustedExtractionHistoryRecoveryRecord {
+	readonly job: ExtractionJob;
+	readonly operation: ExtractionOperationCommit;
+	readonly proposalPresent: boolean;
+	readonly proposal?: unknown;
 }
 
 export interface AddMemoryInput {
@@ -251,6 +271,19 @@ export interface AddManagedMemoryCandidateInput {
 	content: string;
 	rationale: string;
 	source: MemorySource;
+}
+
+export interface CreateRecoveredHistoryCandidateInput {
+	changeSetId: string;
+	managedOperationId: string;
+	jobId: string;
+	operationId: string;
+	proposalFingerprint: string;
+	sessionId: string;
+	type: MemoryType;
+	scope: MemoryScope;
+	content: string;
+	rationale: string;
 }
 
 export interface ExtractionRun {
@@ -442,6 +475,11 @@ export class MemoryStore {
 	private readonly extractionStore: ExtractionStore;
 	private readonly managementStore: ManagementStore;
 	private readonly capsuleStore: CapsuleStore;
+	private activeManagedCommit?: {
+		readonly changeSetId: string;
+		readonly actor: MemoryChangeCreator;
+		readonly operations: readonly MemoryChangeOperation[];
+	};
 	readonly scope: MemoryScope;
 	private closed = false;
 
@@ -485,6 +523,7 @@ export class MemoryStore {
 		if (versionRow.user_version < 8) migrateToVersionEight(this.db);
 		if (versionRow.user_version < 9) migrateToVersionNine(this.db);
 		if (versionRow.user_version < 10) migrateToVersionTen(this.db);
+		if (versionRow.user_version < 11) migrateToVersionEleven(this.db);
 	}
 
 	private migrateToVersionOne(): void {
@@ -1213,6 +1252,7 @@ export class MemoryStore {
 		lineage: { extractionJobId: string },
 		inputs: AddMemoryCandidateInput[],
 		candidateIds?: readonly string[],
+		occurrenceIds?: readonly string[],
 	): MemoryCandidate[] {
 		const inserted = this.withTransaction(() => {
 			if (!this.getExtractionJob(lineage.extractionJobId)) {
@@ -1300,7 +1340,7 @@ export class MemoryStore {
 					);
 				}
 				insertOccurrence.run(
-					this.createId("occ"),
+					occurrenceIds?.[inputIndex] ?? this.createId("occ"),
 					id,
 					null,
 					lineage.extractionJobId ?? null,
@@ -1404,6 +1444,80 @@ export class MemoryStore {
 			},
 		});
 		return this.getMemoryCandidate(candidateId)!;
+	}
+
+	createRecoveredHistoryCandidate(input: CreateRecoveredHistoryCandidateInput): MemoryCandidate {
+		const context = this.activeManagedCommit;
+		if (!context || context.actor !== "user" || context.changeSetId !== input.changeSetId) {
+			throw new Error("Recovered history Candidate requires an active confirmed managed-operation commit");
+		}
+		const managedOperation = context.operations.find((item) => item.operationId === input.managedOperationId);
+		const typed = managedOperation?.typedOperation;
+		const expectedFields = [
+			"kind", "jobId", "operationId", "proposalFingerprint", "content", "type", "scope",
+		].sort();
+		const actualFields = typed ? Object.keys(typed).sort() : [];
+		if (
+			managedOperation?.operationType !== "recover-history-result" ||
+			typed?.kind !== "recover-history-result" ||
+			actualFields.length !== expectedFields.length ||
+			!expectedFields.every((field, index) => field === actualFields[index]) ||
+			typed.jobId !== input.jobId || typed.operationId !== input.operationId ||
+			typed.proposalFingerprint !== input.proposalFingerprint || typed.content !== input.content ||
+			typed.type !== input.type || typed.scope !== input.scope
+		) {
+			throw new Error("Recovered history Candidate input does not match its managed operation");
+		}
+		const jobId = input.jobId.trim();
+		const operationId = input.operationId.trim();
+		const proposalFingerprint = input.proposalFingerprint.trim();
+		const sessionId = input.sessionId.trim();
+		const content = normalizeContent(input.content);
+		const rationale = input.rationale.trim();
+		if (!jobId || !operationId || !proposalFingerprint || !sessionId) {
+			throw new TypeError("Recovered history Candidate lineage must be non-empty");
+		}
+		if (!isMemoryType(input.type) || (input.scope !== "project" && input.scope !== "global")) {
+			throw new TypeError("Recovered history Candidate type and scope must be valid");
+		}
+		if (!rationale) throw new TypeError("Recovered history Candidate rationale must be non-empty");
+		if (findLikelySecrets(content).length > 0) {
+			throw new TypeError("Recovered history Candidate content contains a likely secret");
+		}
+		const job = this.getExtractionJob(jobId);
+		if (!job || job.status !== "committed" || job.sessionId !== sessionId) {
+			throw new Error("Recovered history Candidate Extraction Job lineage is invalid");
+		}
+		const operation = this.listExtractionOperations(jobId).find((item) => item.operationId === operationId);
+		const decisionCompatible = operation?.decisionCode === undefined ||
+			(operation.resultKind === "ignored" && operation.decisionCode !== "confirmed-skip" &&
+				IGNORED_MEMORY_DECISION_CODES.includes(operation.decisionCode as typeof IGNORED_MEMORY_DECISION_CODES[number])) ||
+			(operation.resultKind === "rejected" &&
+				REJECTED_MEMORY_DECISION_CODES.includes(operation.decisionCode as typeof REJECTED_MEMORY_DECISION_CODES[number]));
+		const proposalPresent = Boolean(job.normalizedProposals && Object.hasOwn(job.normalizedProposals, operation?.proposalIndex ?? -1));
+		if (
+			!operation || operation.operationType !== "ignore" ||
+			(operation.resultKind !== "ignored" && operation.resultKind !== "rejected") ||
+			!decisionCompatible || !proposalPresent || operation.proposalFingerprint !== proposalFingerprint
+		) {
+			throw new Error("Recovered history Candidate operation lineage is invalid");
+		}
+		const expiresAt = new Date(this.now().getTime() + this.getCandidateTtlDays() * 86_400_000).toISOString();
+		const recoveredOccurrenceId = this.createId("occ");
+		const candidate = this.insertMemoryCandidatesForLineage({ extractionJobId: jobId }, [{
+			proposedType: input.type,
+			proposedScope: input.scope,
+			proposedAction: "create",
+			content,
+			normalizedFingerprint: candidateFingerprint(input.scope, input.type, content),
+			confidence: 1,
+			rationale,
+			sourceSessionId: sessionId,
+			sourceEntryId: `history:${operationId}`,
+			sourceExcerpt: "User recovered an Extraction History result",
+			expiresAt,
+		}], undefined, [recoveredOccurrenceId])[0]!;
+		return { ...candidate, recoveredOccurrenceId };
 	}
 
 	findPendingCandidateByFingerprint(fingerprint: string): MemoryCandidate | undefined {
@@ -1793,6 +1907,25 @@ export class MemoryStore {
 		return this.extractionStore.listOperations(jobId);
 	}
 
+	getTrustedExtractionHistoryRecoveryRecord(
+		jobId: string,
+		operationId: string,
+	): TrustedExtractionHistoryRecoveryRecord | undefined {
+		const job = this.extractionStore.getJob(jobId);
+		if (!job) return undefined;
+		const operation = this.extractionStore.listOperations(jobId)
+			.find((value) => value.operationId === operationId);
+		if (!operation) return undefined;
+		const proposals = job.normalizedProposals;
+		const proposalPresent = Boolean(proposals && Object.hasOwn(proposals, operation.proposalIndex));
+		return Object.freeze({
+			job,
+			operation,
+			proposalPresent,
+			...(proposalPresent ? { proposal: proposals![operation.proposalIndex] } : {}),
+		});
+	}
+
 	listArtifactExtractionOperations(artifactId: string): readonly MemoryArtifactExtractionOperation[] {
 		const rows = this.db.prepare(`
 			SELECT job_id, operation_type, result_kind, artifact_id, evidence_entry_ids_json
@@ -2022,17 +2155,36 @@ export class MemoryStore {
 	commitManagedOperations<T>(input: {
 		changeSetId: string;
 		actor: "user" | "memory-llm" | "manual-ui";
-		summary: string;
+		summary: string | ((result: T) => string);
 		apply: () => T;
 	}) {
 		return this.withTransaction(() => {
-			const result = input.apply();
+			if (this.activeManagedCommit) throw new Error("Nested managed-operation commits are not supported");
+			const pending = this.managementStore.getChangeSet(input.changeSetId);
+			if (!pending || pending.status !== "awaiting-confirmation") {
+				throw new Error(`ChangeSet is not awaiting confirmation: ${input.changeSetId}`);
+			}
+			this.activeManagedCommit = {
+				changeSetId: pending.id,
+				actor: input.actor,
+				operations: pending.operations,
+			};
+			let result: T;
+			try {
+				result = input.apply();
+			} finally {
+				this.activeManagedCommit = undefined;
+			}
+			const derivedSummary = typeof input.summary === "function" ? input.summary(result) : input.summary;
+			const summary = typeof input.summary === "function"
+				? (redactLikelySecrets(derivedSummary).trim() || "Confirmed ChangeSet committed").slice(0, 2_000)
+				: derivedSummary;
 			const changeSet = this.managementStore.transitionChangeSet({
 				id: input.changeSetId,
 				expectedStatus: "awaiting-confirmation",
 				status: "committed",
 				actor: input.actor,
-				summary: input.summary,
+				summary,
 			});
 			return { result, changeSet };
 		});

@@ -161,6 +161,10 @@ export class ScopedMemoryStore {
 		return this.project.createManagedMemoryCandidate(input);
 	}
 
+	createRecoveredHistoryCandidate(input: Parameters<MemoryStore["createRecoveredHistoryCandidate"]>[0]): MemoryCandidate {
+		return this.project.createRecoveredHistoryCandidate(input);
+	}
+
 	getMemoryCandidate(id: string): MemoryCandidate | undefined {
 		return this.project.getMemoryCandidate(id);
 	}
@@ -448,6 +452,10 @@ export class ScopedMemoryStore {
 
 	getExtractionHistoryItem(jobId: string): ExtractionHistoryItem | undefined {
 		return this.buildExtractionHistory(jobId);
+	}
+
+	getTrustedExtractionHistoryRecoveryRecord(jobId: string, operationId: string) {
+		return this.project.getTrustedExtractionHistoryRecoveryRecord(jobId, operationId);
 	}
 
 	listExtractionOperations(jobId?: string) {

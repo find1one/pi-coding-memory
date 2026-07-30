@@ -15,10 +15,14 @@ import {
 	type SessionBranchIndex,
 } from "../domain/session-turns.ts";
 import type { ExtractionTask, TaskRangeRef } from "../domain/task-types.ts";
+import type { MemoryDecisionCode } from "../domain/memory-decision.ts";
 import type { MemoryRecord, ExtractionArtifactEffect, MemoryType, MemoryScope } from "../memory-store.ts";
 import type { MemoryMutationLock } from "../management/mutation-coordinator.ts";
 import type { ScopedMemoryStore } from "../scoped-memory-store.ts";
-import type { ExtractionOperationCommit } from "../storage/extraction-store.ts";
+import {
+	extractionProposalFingerprint,
+	type ExtractionOperationCommit,
+} from "../storage/extraction-store.ts";
 import type { ScheduledTaskResult, SchedulerTaskControl } from "../workflow/task-scheduler.ts";
 import { buildEvidenceBundle, type EvidenceBundle } from "./evidence-bundle.ts";
 import {
@@ -101,6 +105,7 @@ function candidatePreview(
 function declarations(input: {
 	jobId: string;
 	results: readonly MemoryPolicyResult[];
+	proposals: readonly ProposedMemoryOperation[];
 	bundle: EvidenceBundle;
 	sourceSessionId: string;
 	expiresAt: string;
@@ -110,12 +115,14 @@ function declarations(input: {
 	const effects: ExtractionArtifactEffect[] = [];
 	const excerpts = evidenceText(input.bundle);
 	for (const result of input.results) {
-		const proposed = "operation" in result ? result.operation : undefined;
-		const proposalFingerprint = hash(proposed ?? result);
+		const proposed = input.proposals[result.proposalIndex];
+		if (!proposed) throw new Error("Policy result references a missing normalized proposal");
+		const proposalFingerprint = extractionProposalFingerprint(proposed);
 		let artifactId: string | undefined;
 		let resultKind: ExtractionOperationCommit["resultKind"];
 		let operationType: ExtractionOperationCommit["operationType"];
 		let evidenceEntryIds: readonly string[];
+		let decisionCode: MemoryDecisionCode | undefined;
 		if (result.kind === "active") {
 			artifactId = deterministicId("mem", input.jobId, result.proposalIndex);
 			resultKind = "active";
@@ -150,10 +157,12 @@ function declarations(input: {
 			resultKind = "ignored";
 			operationType = "ignore";
 			evidenceEntryIds = [];
+			decisionCode = result.reason;
 		} else {
 			resultKind = "rejected";
 			operationType = "ignore";
 			evidenceEntryIds = result.evidenceEntryIds;
+			decisionCode = result.code;
 		}
 		operations.push({
 			operationId: deterministicId("op", input.jobId, result.proposalIndex),
@@ -163,6 +172,7 @@ function declarations(input: {
 			resultKind,
 			artifactId,
 			evidenceEntryIds,
+			...(decisionCode ? { decisionCode } : {}),
 		});
 	}
 	return Object.freeze({ operations: Object.freeze(operations), effects: Object.freeze(effects) });
@@ -276,7 +286,7 @@ export class ExtractionRunner {
 				const ttl = this.dependencies.candidateTtlDays ?? 7;
 				const expiresAt = new Date(now().getTime() + ttl * 86_400_000).toISOString();
 				const commit = declarations({
-					jobId: claimed.job.id, results, bundle, sourceSessionId: range.sessionId, expiresAt, store,
+					jobId: claimed.job.id, results, proposals, bundle, sourceSessionId: range.sessionId, expiresAt, store,
 				});
 				const outcome = results.length === 0 ? "valid-empty-committed" :
 					task.mode === "automatic" ? "automatic-committed" : "manual-review-committed";

@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { candidateFingerprint, redactLikelySecrets } from "../candidate-consolidator.ts";
-import type { MemoryStore } from "../memory-store.ts";
+import {
+	buildHistoryResultRecoveryDraft,
+	buildHistoryResultSnapshot,
+	HistoryResultRecoveryError,
+	resolveHistoryResultRecovery,
+	type HistoryResultRecoveryDraft,
+	type HistoryResultRecoverySource,
+} from "../extraction/history-result-recovery.ts";
+import type { MemoryCandidate, MemoryStore } from "../memory-store.ts";
 import type { MemoryChangeCreator, MemoryChangeSet } from "../storage/management-store.ts";
 import type { ScopedMemoryStore } from "../scoped-memory-store.ts";
 import {
@@ -74,6 +82,9 @@ export type MemoryMutationCommitResult =
 	};
 
 function operationTarget(operation: MemoryManagementOperation): string | undefined {
+	if (operation.kind === "recover-history-result") {
+		return `history-result:${operation.jobId}:${operation.operationId}`;
+	}
 	if ("memoryId" in operation) return `memory:${operation.scope}:${operation.memoryId}`;
 	if ("candidateId" in operation) return `candidate:project:${operation.candidateId}`;
 	if ("capsuleId" in operation) return `capsule:${operation.capsuleId}`;
@@ -81,6 +92,7 @@ function operationTarget(operation: MemoryManagementOperation): string | undefin
 }
 
 function operationScope(operation: MemoryManagementOperation): "project" | "global" | "capsule" {
+	if (operation.kind === "recover-history-result") return "project";
 	if ("scope" in operation) return operation.scope;
 	if ("capsuleId" in operation) return "capsule";
 	return "project";
@@ -92,6 +104,26 @@ function immutable<T>(value: T): T {
 		Object.freeze(value);
 	}
 	return value;
+}
+
+function recoveredCandidateResult(value: unknown): {
+	readonly candidateId: string;
+	readonly occurrenceId: string;
+} {
+	if (value === null || typeof value !== "object") {
+		throw new Error("Recovered history Candidate result is unavailable");
+	}
+	const candidate = value as Partial<MemoryCandidate>;
+	const recoveredOccurrenceId = (value as { readonly recoveredOccurrenceId?: unknown }).recoveredOccurrenceId;
+	const occurrenceExists = Array.isArray(candidate.occurrences) &&
+		candidate.occurrences.some((occurrence) => occurrence.id === recoveredOccurrenceId);
+	if (
+		typeof candidate.id !== "string" || !candidate.id ||
+		typeof recoveredOccurrenceId !== "string" || !recoveredOccurrenceId || !occurrenceExists
+	) {
+		throw new Error("Recovered history Candidate result identity is unavailable");
+	}
+	return { candidateId: candidate.id, occurrenceId: recoveredOccurrenceId };
 }
 
 export class MemoryMutationCoordinator {
@@ -108,6 +140,7 @@ export class MemoryMutationCoordinator {
 	private storeForChangeSetOperations(operations: readonly MemoryManagementOperation[]): MemoryStore {
 		if (operations.length === 1) {
 			const operation = operations[0];
+			if (operation.kind === "recover-history-result") return this.dependencies.store.project;
 			if ("scope" in operation && operation.scope === "global" &&
 				operation.kind !== "move-memory" && operation.kind !== "propose-candidate") {
 				if (!this.dependencies.store.global) throw new Error("Global memory is unavailable");
@@ -128,6 +161,10 @@ export class MemoryMutationCoordinator {
 
 	private snapshotFor(operation: MemoryManagementOperation): ArtifactSnapshot | undefined {
 		const { store } = this.dependencies;
+		if (operation.kind === "recover-history-result") {
+			const { source } = this.validateHistoryRecoveryOperation(operation);
+			return buildHistoryResultSnapshot(source);
+		}
 		if (operation.kind === "replace-memory") {
 			const memory = store.getMemory(operation.scope, operation.memoryId);
 			const replacement = store.getMemory(operation.replacementScope, operation.replacementMemoryId);
@@ -151,6 +188,32 @@ export class MemoryMutationCoordinator {
 			return snapshot;
 		}
 		return undefined;
+	}
+
+	private validateHistoryRecoveryOperation(
+		operation: Extract<MemoryManagementOperation, { kind: "recover-history-result" }>,
+	): { readonly source: HistoryResultRecoverySource; readonly draft: HistoryResultRecoveryDraft } {
+		const source = resolveHistoryResultRecovery(
+			this.dependencies.store,
+			operation.jobId,
+			operation.operationId,
+		);
+		if (source.proposalFingerprint !== operation.proposalFingerprint) {
+			throw new HistoryResultRecoveryError("stale", "整理结果已发生变化，请刷新后重试");
+		}
+		const draft = buildHistoryResultRecoveryDraft(source, source.recoverability === "direct-candidate" ? {} : {
+			content: operation.content,
+			type: operation.type,
+			scope: operation.scope,
+		});
+		if (
+			draft.jobId !== operation.jobId || draft.operationId !== operation.operationId ||
+			draft.proposalFingerprint !== operation.proposalFingerprint || draft.content !== operation.content ||
+			draft.type !== operation.type || draft.scope !== operation.scope
+		) {
+			throw new HistoryResultRecoveryError("invalid-edits", "恢复候选与可信整理来源不一致");
+		}
+		return { source, draft };
 	}
 
 	private validateOperationSet(operations: readonly MemoryManagementOperation[]): void {
@@ -248,7 +311,7 @@ export class MemoryMutationCoordinator {
 		return stale ? immutable(refreshed) : undefined;
 	}
 
-	private executeOperation(operation: MemoryManagementOperation, operationId: string): unknown {
+	private executeOperation(operation: MemoryManagementOperation, operationId: string, changeSetId: string): unknown {
 		const { store } = this.dependencies;
 		switch (operation.kind) {
 			case "create-memory": {
@@ -319,6 +382,21 @@ export class MemoryMutationCoordinator {
 					rationale: operation.rationale,
 					source: operation.source,
 				});
+			case "recover-history-result": {
+				const { source, draft } = this.validateHistoryRecoveryOperation(operation);
+				return store.createRecoveredHistoryCandidate({
+					changeSetId,
+					managedOperationId: operationId,
+					jobId: draft.jobId,
+					operationId: draft.operationId,
+					proposalFingerprint: draft.proposalFingerprint,
+					sessionId: source.sessionId,
+					type: draft.type,
+					scope: draft.scope,
+					content: draft.content,
+					rationale: draft.rationale,
+				});
+			}
 			case "move-memory": return store.moveMemory(operation.scope, operation.memoryId);
 			case "deactivate-capsule":
 			case "regenerate-capsule":
@@ -372,7 +450,7 @@ export class MemoryMutationCoordinator {
 				);
 				if (external) {
 					const results = operations.map((operation, index) =>
-						this.executeOperation(operation, changeSet.operations[index].operationId));
+						this.executeOperation(operation, changeSet.operations[index].operationId, id));
 					const committed = located.store.transitionMemoryChangeSet({
 						id,
 						expectedStatus: "awaiting-confirmation",
@@ -382,12 +460,26 @@ export class MemoryMutationCoordinator {
 					});
 					return immutable({ status: "committed", reused: false, changeSet: committed, results });
 				}
+				const baseSummary = `Confirmed ${confirmation.level} ChangeSet committed`;
+				const hasHistoryRecovery = operations.some((operation) => operation.kind === "recover-history-result");
 				const committed = located.store.commitManagedOperations({
 					changeSetId: id,
 					actor: confirmation.actor,
-					summary: `Confirmed ${confirmation.level} ChangeSet committed`,
+					summary: hasHistoryRecovery
+						? (results: readonly unknown[]) => {
+							const recoveries = operations.flatMap((operation, index) => {
+								if (operation.kind !== "recover-history-result") return [];
+								const identity = recoveredCandidateResult(results[index]);
+								return [
+									`recovered history ${operation.jobId}/${operation.operationId} as Candidate ` +
+									`${identity.candidateId} occurrence ${identity.occurrenceId}`,
+								];
+							});
+							return `${baseSummary}; ${recoveries.join("; ")}`;
+						}
+						: baseSummary,
 					apply: () => operations.map((operation, index) =>
-						this.executeOperation(operation, changeSet.operations[index].operationId)),
+						this.executeOperation(operation, changeSet.operations[index].operationId, id)),
 				});
 				return immutable({ status: "committed", reused: false, changeSet: committed.changeSet, results: committed.result });
 			} catch (error) {

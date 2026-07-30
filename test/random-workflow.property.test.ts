@@ -1,14 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { findLikelySecrets } from "../extensions/coding-memory/candidate-consolidator.ts";
+import {
+	IGNORED_MEMORY_DECISION_CODES,
+	REJECTED_MEMORY_DECISION_CODES,
+	type MemoryDecisionCode,
+} from "../extensions/coding-memory/domain/memory-decision.ts";
 import type { ExtractionProgress } from "../extensions/coding-memory/domain/extraction-progress.ts";
 import type { ExtractionTask } from "../extensions/coding-memory/domain/task-types.ts";
+import {
+	buildHistoryResultRecoveryDraft,
+	resolveHistoryResultRecovery,
+} from "../extensions/coding-memory/extraction/history-result-recovery.ts";
 import { MemoryMutationCoordinator, SerialMemoryMutationLock } from "../extensions/coding-memory/management/mutation-coordinator.ts";
 import { buildFtsQuery, selectMemories } from "../extensions/coding-memory/retrieval.ts";
 import { ScopedMemoryStore } from "../extensions/coding-memory/scoped-memory-store.ts";
 import type { ExtractionOperationCommit } from "../extensions/coding-memory/storage/extraction-store.ts";
 import { MemoryTaskScheduler } from "../extensions/coding-memory/workflow/task-scheduler.ts";
-import { createTestMemoryStore } from "./helpers.ts";
+import { createHistoryResultFixture, createTestMemoryStore } from "./helpers.ts";
 
 const SEEDS = [3, 17, 99, 0x21c0] as const;
 const EVENT_KINDS = [
@@ -75,6 +85,26 @@ function task(id: string, startSequence: number, endSequence: number): Extractio
 
 function failure(seed: number, step: number, prefix: readonly ExecutedEvent[], error: unknown): Error {
 	return new Error(`random workflow failure seed=${seed} step=${step} prefix=${JSON.stringify(prefix)} cause=${error instanceof Error ? error.message : String(error)}`);
+}
+
+function assertSecretAbsent(value: unknown, secret: string): void {
+	const seen = new WeakSet<object>();
+	const visit = (item: unknown): void => {
+		if (typeof item === "string") {
+			assert.equal(item.includes(secret), false);
+			return;
+		}
+		if (!item || typeof item !== "object" || seen.has(item)) return;
+		seen.add(item);
+		if (item instanceof Error) {
+			visit(item.name);
+			visit(item.message);
+			visit(item.cause);
+		}
+		for (const nested of Object.values(item)) visit(nested);
+	};
+	visit(value);
+	assert.equal(JSON.stringify(value)?.includes(secret) ?? false, false);
 }
 
 test("fixed-seed durable workflow sequences preserve global Memory invariants", async () => {
@@ -218,6 +248,13 @@ test("fixed-seed durable workflow sequences preserve global Memory invariants", 
 				}
 				const operations = store.listExtractionOperations();
 				assert.equal(new Set(operations.map((item) => item.operationId)).size, operations.length);
+				for (const item of operations) {
+					if (item.resultKind === "ignored") {
+						assert.equal(IGNORED_MEMORY_DECISION_CODES.includes(item.decisionCode as never), true);
+					} else if (item.resultKind === "rejected") {
+						assert.equal(REJECTED_MEMORY_DECISION_CODES.includes(item.decisionCode as never), true);
+					} else assert.equal(item.decisionCode, undefined);
+				}
 				assert.equal(JSON.stringify(entries), rawSnapshot);
 			}
 		} catch (error) {
@@ -227,4 +264,117 @@ test("fixed-seed durable workflow sequences preserve global Memory invariants", 
 		}
 	}
 	assert.deepEqual([...covered].sort(), [...EVENT_KINDS].sort());
+});
+
+test("fixed-seed history recoveries are monotonic, immutable, retrieval-isolated, and excerpt-safe", async () => {
+	const recoverableDecisions: readonly MemoryDecisionCode[] = ["project-state", "invalid-source", "secret-detected"];
+	const seenResultKinds = new Set<"ignored" | "rejected">();
+	for (const seed of SEEDS) {
+		const random = prng(seed);
+		for (let step = 0; step < recoverableDecisions.length * 2; step += 1) {
+			const decisionCode = recoverableDecisions[step % recoverableDecisions.length]!;
+			const resultKind = decisionCode === "project-state" ? "ignored" : "rejected";
+			seenResultKinds.add(resultKind);
+			const secretToken = decisionCode === "secret-detected"
+				? `sk-abcdefghijklmnopqrstuvwxyz0123456789_${seed.toString(36)}_${step.toString(36)}_${random().toString(36)}z`
+				: undefined;
+			if (secretToken) {
+				assert.deepEqual(findLikelySecrets(secretToken), [{
+					kind: "openai_key", value: secretToken, start: 0, end: secretToken.length,
+				}]);
+			}
+			const proposalContent = decisionCode === "secret-detected"
+				? `private proposal ${secretToken}`
+				: `private proposal seed-${seed}-step-${step}-${random()}`;
+			const value = createHistoryResultFixture({
+				resultKind,
+				decisionCode,
+				proposal: {
+					action: "create", type: decisionCode === "project-state" ? "project_state" : "workflow", scope: "project", content: proposalContent,
+					evidenceEntryIds: decisionCode === "invalid-source" ? ["missing-entry"] : ["entry-1"],
+					confidence: 0.9, rationale: "property recovery",
+				},
+			});
+			try {
+				const beforeCandidates = value.project.listPendingCandidates().length;
+				const beforeOperation = value.project.listExtractionOperations(value.jobId)[0]!;
+				assert.equal(beforeOperation.resultKind, resultKind);
+				assert.equal(beforeOperation.decisionCode, decisionCode);
+				const source = resolveHistoryResultRecovery(value.store, value.jobId, value.operationId);
+				const safeRecoveredContent = `safe recovered seed-${seed}-step-${step}`;
+				const edits = source.recoverability === "direct-candidate" ? {} : {
+					content: safeRecoveredContent,
+					type: "workflow" as const,
+					scope: "project" as const,
+				};
+				let surfacedSecretError: unknown;
+				if (decisionCode === "secret-detected") {
+					try {
+						buildHistoryResultRecoveryDraft(source, {
+							content: proposalContent, type: "workflow", scope: "project",
+						});
+					} catch (error) {
+						surfacedSecretError = error;
+					}
+					assert.ok(surfacedSecretError instanceof Error);
+				}
+				const recovery = buildHistoryResultRecoveryDraft(source, edits);
+				let changeId = 0;
+				const coordinator = new MemoryMutationCoordinator({
+					store: value.store,
+					lock: new SerialMemoryMutationLock(),
+					createChangeSetId: () => `property-recovery-${seed}-${step}-${++changeId}`,
+					createOperationId: () => `property-managed-${seed}-${step}-${changeId}`,
+				});
+				const draft = coordinator.createDraft([{
+					kind: "recover-history-result",
+					jobId: recovery.jobId,
+					operationId: recovery.operationId,
+					proposalFingerprint: recovery.proposalFingerprint,
+					content: recovery.content,
+					type: recovery.type,
+					scope: recovery.scope,
+				}], "manual-ui");
+				coordinator.requestConfirmation(draft.id, "manual-ui");
+				const commitResult = await coordinator.commit(draft.id, { level: "normal", actor: "user" });
+				assert.equal(commitResult.status, "committed");
+				const candidates = value.project.listPendingCandidates();
+				assert.equal(candidates.length >= beforeCandidates, true);
+				assert.deepEqual(value.project.listExtractionOperations(value.jobId)[0], beforeOperation);
+				const recovered = candidates.find((candidate) => candidate.content === recovery.content)!;
+				assert.equal(recovered.sourceExcerpt.includes(proposalContent), false);
+				assert.equal(recovered.sourceExcerpt, "User recovered an Extraction History result");
+				if (decisionCode === "secret-detected") {
+					const surfacedValues = [
+						source,
+						recovery,
+						commitResult,
+						recovered,
+						value.project.getMemoryChangeSet(draft.id),
+						value.project.listMemoryManagementAudit(draft.id),
+						value.store.getExtractionHistoryItem(value.jobId),
+						surfacedSecretError,
+					];
+					for (const surfaced of surfacedValues) {
+						assertSecretAbsent(surfaced, secretToken!);
+						assertSecretAbsent(surfaced, proposalContent);
+					}
+					assert.equal(recovered.content, safeRecoveredContent);
+					assert.equal(recovered.occurrences.length > 0, true);
+				}
+				const query = buildFtsQuery(recovered.content);
+				const selected = selectMemories({
+					memories: value.project.listActiveMemories(),
+					ftsMatches: query ? value.project.searchFts(query) : [],
+					prompt: recovered.content,
+				});
+				assert.equal(selected.items.some((item) => item.memory.content === recovered.content), false);
+			} catch (error) {
+				throw failure(seed, step, [{ kind: "manual", nonce: step }], error);
+			} finally {
+				value.close();
+			}
+		}
+	}
+	assert.deepEqual([...seenResultKinds].sort(), ["ignored", "rejected"]);
 });

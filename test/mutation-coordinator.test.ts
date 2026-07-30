@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import type { MemoryDecisionCode } from "../extensions/coding-memory/domain/memory-decision.ts";
+import {
+	buildHistoryResultRecoveryDraft,
+	resolveHistoryResultRecovery,
+} from "../extensions/coding-memory/extraction/history-result-recovery.ts";
 import {
 	MemoryMutationCoordinator,
 	SerialMemoryMutationLock,
 } from "../extensions/coding-memory/management/mutation-coordinator.ts";
 import { buildCapsuleSnapshot } from "../extensions/coding-memory/management/memory-change-set.ts";
 import { ScopedMemoryStore } from "../extensions/coding-memory/scoped-memory-store.ts";
-import { createTestMemoryStore } from "./helpers.ts";
+import { extractionProposalFingerprint } from "../extensions/coding-memory/storage/extraction-store.ts";
+import { createHistoryResultFixture, createTestMemoryStore } from "./helpers.ts";
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -110,6 +117,393 @@ function addPendingCandidate(
 		expiresAt: "2026-08-05T00:00:00.000Z",
 	}])[0];
 }
+
+function coordinatorHistoryFixture(resultKind: "ignored" | "rejected", decisionCode: MemoryDecisionCode) {
+	const seeded = createHistoryResultFixture({
+		resultKind,
+		decisionCode,
+		proposal: {
+			action: "create", type: "project_state", scope: "project", content: "Nebula uses FastAPI",
+			evidenceEntryIds: ["entry-1"], confidence: 0.9, rationale: "state",
+		},
+	});
+	const coordinator = new MemoryMutationCoordinator({
+		store: seeded.store,
+		lock: new SerialMemoryMutationLock(),
+		createOperationId: () => "managed-history-recovery",
+		createChangeSetId: () => "change-history-recovery",
+	});
+	const source = resolveHistoryResultRecovery(seeded.store, seeded.jobId, seeded.operationId);
+	const draft = buildHistoryResultRecoveryDraft(source, source.recoverability === "direct-candidate" ? {} : {
+		content: "Nebula uses FastAPI", type: "project_state", scope: "project",
+	});
+	return {
+		...seeded,
+		coordinator,
+		recoveryOperation: {
+			kind: "recover-history-result" as const,
+			jobId: draft.jobId,
+			operationId: draft.operationId,
+			proposalFingerprint: draft.proposalFingerprint,
+			content: draft.content,
+			type: draft.type,
+			scope: draft.scope,
+		},
+	};
+}
+
+test("confirmed history recovery creates a Candidate and leaves the original operation immutable", async (t) => {
+	const value = coordinatorHistoryFixture("ignored", "project-state");
+	t.after(value.close);
+	const before = value.project.listExtractionOperations(value.jobId)[0];
+	const draft = value.coordinator.createDraft([value.recoveryOperation], "manual-ui");
+	assert.equal(draft.riskLevel, "normal");
+	assert.equal(value.project.listPendingCandidates().length, 0);
+	const committed = await confirmAndCommit(value.coordinator, draft.id);
+	assert.equal(committed.status, "committed");
+	const candidate = value.project.listPendingCandidates()[0]!;
+	assert.equal(candidate.content, "Nebula uses FastAPI");
+	assert.equal(candidate.proposedAction, "create");
+	assert.equal(candidate.extractionJobId, value.jobId);
+	assert.equal(candidate.sourceEntryId, `history:${value.operationId}`);
+	assert.equal(candidate.sourceExcerpt, "User recovered an Extraction History result");
+	const occurrence = candidate.occurrences[0]!;
+	assert.deepEqual(value.project.listExtractionOperations(value.jobId)[0], before);
+	assert.equal(value.project.listMemories().length, 0);
+	const committedAudit = value.project.listMemoryManagementAudit(draft.id)
+		.find((item) => item.eventType === "committed")!;
+	assert.match(committedAudit.summary, new RegExp(candidate.id, "u"));
+	assert.match(committedAudit.summary, new RegExp(occurrence.id, "u"));
+	assert.match(committedAudit.summary, new RegExp(value.operationId, "u"));
+	const replay = await value.coordinator.commit(draft.id, { level: "normal", actor: "user" });
+	assert.equal(replay.status, "committed");
+	assert.equal(replay.reused, true);
+	assert.equal(value.project.listPendingCandidates()[0]?.occurrences.length, 1);
+	assert.equal(
+		value.project.listMemoryManagementAudit(draft.id).filter((item) => item.eventType === "committed").length,
+		1,
+	);
+});
+
+test("history recovery stale-checks source and repeated recovery consolidates occurrences", async (t) => {
+	const stale = coordinatorHistoryFixture("ignored", "project-state");
+	t.after(stale.close);
+	const staleDraft = stale.coordinator.createDraft([stale.recoveryOperation], "manual-ui");
+	stale.coordinator.requestConfirmation(staleDraft.id, "manual-ui");
+	const db = (stale.project as unknown as { db: DatabaseSync }).db;
+	db.prepare("UPDATE memory_operations SET proposal_fingerprint = ? WHERE operation_id = ?")
+		.run("changed-fingerprint", stale.operationId);
+	const staleResult = await stale.coordinator.commit(staleDraft.id, { level: "normal", actor: "user" });
+	assert.equal(staleResult.status, "stale");
+	assert.equal(stale.project.listPendingCandidates().length, 0);
+
+	const repeated = coordinatorHistoryFixture("ignored", "project-state");
+	t.after(repeated.close);
+	const first = repeated.coordinator.createDraft([repeated.recoveryOperation], "manual-ui");
+	assert.equal((await confirmAndCommit(repeated.coordinator, first.id)).status, "committed");
+	const firstCandidate = repeated.project.listPendingCandidates()[0]!;
+	const firstOccurrence = firstCandidate.occurrences[0]!;
+	const firstAudit = repeated.project.listMemoryManagementAudit(first.id)
+		.find((item) => item.eventType === "committed")!;
+	const secondCoordinator = new MemoryMutationCoordinator({
+		store: repeated.store,
+		lock: new SerialMemoryMutationLock(),
+		createOperationId: () => "managed-history-recovery-2",
+		createChangeSetId: () => "change-history-recovery-2",
+	});
+	const second = secondCoordinator.createDraft([repeated.recoveryOperation], "manual-ui");
+	assert.equal((await confirmAndCommit(secondCoordinator, second.id)).status, "committed");
+	assert.equal(repeated.project.listPendingCandidates().length, 1);
+	const consolidated = repeated.project.listPendingCandidates()[0]!;
+	assert.equal(consolidated.occurrences.length, 2);
+	const secondOccurrence = consolidated.occurrences.find((item) => item.id !== firstOccurrence.id)!;
+	const secondAudit = repeated.project.listMemoryManagementAudit(second.id)
+		.find((item) => item.eventType === "committed")!;
+	assert.match(firstAudit.summary, new RegExp(firstCandidate.id, "u"));
+	assert.match(firstAudit.summary, new RegExp(firstOccurrence.id, "u"));
+	assert.match(secondAudit.summary, new RegExp(consolidated.id, "u"));
+	assert.match(secondAudit.summary, new RegExp(secondOccurrence.id, "u"));
+	assert.notEqual(firstAudit.summary, secondAudit.summary);
+});
+
+test("recovered Candidate creation requires its exact active confirmed managed operation", (t) => {
+	const direct = coordinatorHistoryFixture("ignored", "project-state");
+	t.after(direct.close);
+	const directInput = {
+		changeSetId: "missing-change-set",
+		managedOperationId: "missing-managed-operation",
+		jobId: direct.jobId,
+		operationId: direct.operationId,
+		proposalFingerprint: direct.proposalFingerprint,
+		sessionId: "session-history-recovery",
+		type: "project_state" as const,
+		scope: "project" as const,
+		content: "Nebula uses FastAPI",
+		rationale: "Recovered by user from Ignored project-state result",
+	};
+	assert.throws(() => direct.project.createRecoveredHistoryCandidate(directInput), /confirmed|managed|context/iu);
+	assert.equal(direct.project.listPendingCandidates().length, 0);
+
+	const scoped = coordinatorHistoryFixture("ignored", "project-state");
+	t.after(scoped.close);
+	assert.throws(() => scoped.store.createRecoveredHistoryCandidate({
+		...directInput,
+		jobId: scoped.jobId,
+		operationId: scoped.operationId,
+		proposalFingerprint: scoped.proposalFingerprint,
+	}), /confirmed|managed|context/iu);
+	assert.equal(scoped.project.listPendingCandidates().length, 0);
+
+	const tampered = coordinatorHistoryFixture("ignored", "project-state");
+	t.after(tampered.close);
+	const changeSet = tampered.coordinator.createDraft([tampered.recoveryOperation], "manual-ui");
+	tampered.coordinator.requestConfirmation(changeSet.id, "manual-ui");
+	assert.throws(() => tampered.project.commitManagedOperations({
+		changeSetId: changeSet.id,
+		actor: "user",
+		summary: "should roll back",
+		apply: () => tampered.project.createRecoveredHistoryCandidate({
+			...directInput,
+			changeSetId: changeSet.id,
+			managedOperationId: "wrong-managed-operation",
+			jobId: tampered.jobId,
+			operationId: tampered.operationId,
+			proposalFingerprint: tampered.proposalFingerprint,
+		}),
+	}), /match|managed|operation/iu);
+	assert.equal(tampered.project.listPendingCandidates().length, 0);
+	assert.throws(() => tampered.project.commitManagedOperations({
+		changeSetId: changeSet.id,
+		actor: "user",
+		summary: "should roll back",
+		apply: () => tampered.project.createRecoveredHistoryCandidate({
+			...directInput,
+			changeSetId: changeSet.id,
+			managedOperationId: changeSet.operations[0]!.operationId,
+			jobId: tampered.jobId,
+			operationId: tampered.operationId,
+			proposalFingerprint: tampered.proposalFingerprint,
+			content: "tampered content",
+		}),
+	}), /match|managed|operation/iu);
+	assert.equal(tampered.project.listPendingCandidates().length, 0);
+	assert.equal(tampered.project.getMemoryChangeSet(changeSet.id)?.status, "awaiting-confirmation");
+	assert.throws(() => tampered.project.createRecoveredHistoryCandidate({
+		...directInput,
+		changeSetId: changeSet.id,
+		managedOperationId: changeSet.operations[0]!.operationId,
+		jobId: tampered.jobId,
+		operationId: tampered.operationId,
+		proposalFingerprint: tampered.proposalFingerprint,
+	}), /confirmed|managed|context/iu);
+});
+
+test("confirmed Skip cannot create a recovered Candidate even inside a managed commit", (t) => {
+	const project = createTestMemoryStore();
+	t.after(() => project.close());
+	const job = project.commitConfirmedSkip({
+		identity: {
+			sessionId: "skip-recovery-session", branchId: "root", startEntryId: "entry-1", endEntryId: "entry-1",
+			startSequence: 0, endSequence: 0,
+		},
+		progress: {
+			sessionId: "skip-recovery-session", branchId: "root", processedThroughEntryId: "entry-1",
+			processedThroughSequence: 0, unprocessedTurnCount: 0, updatedAt: "2026-07-29T00:00:00.000Z",
+		},
+	});
+	const sourceOperation = project.listExtractionOperations(job.id)[0]!;
+	const recoveryOperation = {
+		kind: "recover-history-result",
+		jobId: job.id,
+		operationId: sourceOperation.operationId,
+		proposalFingerprint: sourceOperation.proposalFingerprint,
+		content: "Should not recover",
+		type: "workflow",
+		scope: "project",
+	} as const;
+	const changeSet = project.createMemoryChangeSet({
+		riskLevel: "normal",
+		createdBy: "manual-ui",
+		summary: "invalid Skip recovery",
+		operations: [{
+			operationId: "managed-skip-recovery",
+			operationType: recoveryOperation.kind,
+			typedOperation: recoveryOperation,
+			afterPreview: { status: "pending" },
+		}],
+	});
+	project.transitionMemoryChangeSet({
+		id: changeSet.id,
+		expectedStatus: "draft",
+		status: "awaiting-confirmation",
+		actor: "manual-ui",
+		summary: "presented",
+	});
+	assert.throws(() => project.commitManagedOperations({
+		changeSetId: changeSet.id,
+		actor: "user",
+		summary: "should roll back",
+		apply: () => project.createRecoveredHistoryCandidate({
+			changeSetId: changeSet.id,
+			managedOperationId: "managed-skip-recovery",
+			jobId: job.id,
+			operationId: sourceOperation.operationId,
+			proposalFingerprint: sourceOperation.proposalFingerprint,
+			sessionId: job.sessionId,
+			type: "workflow",
+			scope: "project",
+			content: "Should not recover",
+			rationale: "invalid",
+		}),
+	}), /skip|recover|operation|source/iu);
+	assert.equal(project.listPendingCandidates().length, 0);
+	assert.equal(project.getMemoryChangeSet(changeSet.id)?.status, "awaiting-confirmation");
+});
+
+test("commit-gate revalidation turns secret-bearing source drift stale without leaking it", async (t) => {
+	const value = coordinatorHistoryFixture("ignored", "project-state");
+	t.after(value.close);
+	const draft = value.coordinator.createDraft([value.recoveryOperation], "manual-ui");
+	value.coordinator.requestConfirmation(draft.id, "manual-ui");
+	const secret = "sk-123456789012345678901234";
+	const db = (value.project as unknown as { db: DatabaseSync }).db;
+	db.prepare("UPDATE extraction_jobs SET normalized_proposals_json = ? WHERE id = ?").run(JSON.stringify([{
+		action: "create", type: "project_state", scope: "project", content: `unsafe ${secret}`,
+		evidenceEntryIds: ["entry-1"], confidence: 0.9, rationale: "state",
+	}]), value.jobId);
+	const result = await value.coordinator.commit(draft.id, { level: "normal", actor: "user" });
+	assert.equal(result.status, "stale");
+	assert.equal(value.project.listPendingCandidates().length, 0);
+	assert.equal(JSON.stringify(result).includes(secret), false);
+	assert.equal(value.project.listMemoryManagementAudit(draft.id).some((item) => item.summary.includes(secret)), false);
+});
+
+test("Rejected recovery drops evidence and target authority and blocks secrets before persistence", async (t) => {
+	const value = createHistoryResultFixture({
+		resultKind: "rejected",
+		decisionCode: "target-not-found",
+		proposal: {
+			action: "supersede", targetMemoryId: "memory-old", content: "Replacement workflow",
+			evidenceEntryIds: ["entry-1"], rationale: "target missing",
+		},
+	});
+	t.after(value.close);
+	const coordinator = new MemoryMutationCoordinator({ store: value.store, lock: new SerialMemoryMutationLock() });
+	const source = resolveHistoryResultRecovery(value.store, value.jobId, value.operationId);
+	const recovery = buildHistoryResultRecoveryDraft(source, {
+		content: "Replacement workflow", type: "workflow", scope: "project",
+	});
+	const recoveryOperation = {
+		kind: "recover-history-result" as const,
+		jobId: recovery.jobId,
+		operationId: recovery.operationId,
+		proposalFingerprint: recovery.proposalFingerprint,
+		content: recovery.content,
+		type: recovery.type,
+		scope: recovery.scope,
+	};
+	const draft = coordinator.createDraft([recoveryOperation], "manual-ui");
+	assert.equal((await confirmAndCommit(coordinator, draft.id)).status, "committed");
+	const candidate = value.project.listPendingCandidates()[0]!;
+	assert.equal(candidate.targetMemoryId, undefined);
+	assert.equal(candidate.confidence, 1);
+	assert.equal(candidate.sourceEntryId, `history:${value.operationId}`);
+	assert.deepEqual(candidate.occurrences.map((item) => item.sourceEntryId), [`history:${value.operationId}`]);
+	assert.equal(candidate.occurrences.some((item) => item.sourceEntryId === "entry-1"), false);
+
+	const secret = "sk-123456789012345678901234";
+	assert.throws(() => coordinator.createDraft([{
+		...recoveryOperation, content: `unsafe ${secret}`,
+	}], "manual-ui"), /secret|秘密/iu);
+	assert.equal(value.project.listMemoryChangeSets().some((item) => JSON.stringify(item).includes(secret)), false);
+});
+
+test("global, legacy-fingerprint, and target-only recovery stay in the Candidate workflow", async (t) => {
+	const globalValue = createHistoryResultFixture({
+		resultKind: "ignored",
+		decisionCode: "project-state",
+		proposal: {
+			action: "create", type: "project_state", scope: "global", content: "Global architecture state",
+			evidenceEntryIds: ["entry-1"], confidence: 0.9, rationale: "state",
+		},
+	});
+	t.after(globalValue.close);
+	const globalCoordinator = new MemoryMutationCoordinator({
+		store: globalValue.store, lock: new SerialMemoryMutationLock(),
+	});
+	const globalSource = resolveHistoryResultRecovery(globalValue.store, globalValue.jobId, globalValue.operationId);
+	const globalDraft = buildHistoryResultRecoveryDraft(globalSource, {});
+	const globalChangeSet = globalCoordinator.createDraft([{
+		kind: "recover-history-result",
+		jobId: globalDraft.jobId,
+		operationId: globalDraft.operationId,
+		proposalFingerprint: globalDraft.proposalFingerprint,
+		content: globalDraft.content,
+		type: globalDraft.type,
+		scope: globalDraft.scope,
+	}], "manual-ui");
+	assert.equal(globalChangeSet.riskLevel, "normal");
+	assert.equal((await confirmAndCommit(globalCoordinator, globalChangeSet.id)).status, "committed");
+	assert.equal(globalValue.project.listPendingCandidates()[0]?.proposedScope, "global");
+	assert.equal(globalValue.project.listMemories().length, 0);
+
+	const legacy = createHistoryResultFixture({
+		resultKind: "ignored",
+		decisionCode: "project-state",
+		proposal: {
+			action: "create", type: "project_state", scope: "project", content: "Legacy state",
+			evidenceEntryIds: ["entry-1"], confidence: 0.9, rationale: "state",
+		},
+	});
+	t.after(legacy.close);
+	const legacyDb = (legacy.project as unknown as { db: DatabaseSync }).db;
+	const legacyFingerprint = extractionProposalFingerprint({
+		kind: "ignored", proposalIndex: 0, reason: "project-state",
+	});
+	legacyDb.prepare("UPDATE memory_operations SET decision_code = NULL, proposal_fingerprint = ? WHERE operation_id = ?")
+		.run(legacyFingerprint, legacy.operationId);
+	const legacySource = resolveHistoryResultRecovery(legacy.store, legacy.jobId, legacy.operationId);
+	assert.equal(legacySource.recoverability, "rebuild-candidate");
+	const legacyDraft = buildHistoryResultRecoveryDraft(legacySource, {
+		content: "Legacy state", type: "project_state", scope: "project",
+	});
+	const legacyCoordinator = new MemoryMutationCoordinator({ store: legacy.store, lock: new SerialMemoryMutationLock() });
+	const legacyChangeSet = legacyCoordinator.createDraft([{
+		kind: "recover-history-result",
+		jobId: legacyDraft.jobId,
+		operationId: legacyDraft.operationId,
+		proposalFingerprint: legacyDraft.proposalFingerprint,
+		content: legacyDraft.content,
+		type: legacyDraft.type,
+		scope: legacyDraft.scope,
+	}], "manual-ui");
+	assert.equal((await confirmAndCommit(legacyCoordinator, legacyChangeSet.id)).status, "committed");
+	assert.equal(legacy.project.listPendingCandidates()[0]?.extractionJobId, legacy.jobId);
+
+	const targetOnly = createHistoryResultFixture({
+		resultKind: "rejected",
+		decisionCode: "target-not-found",
+		proposal: { action: "reinforce", targetMemoryId: "missing-target", evidenceEntryIds: ["entry-1"] },
+	});
+	t.after(targetOnly.close);
+	const targetSource = resolveHistoryResultRecovery(targetOnly.store, targetOnly.jobId, targetOnly.operationId);
+	assert.equal(targetSource.recoverability, "blank-candidate");
+	const targetDraft = buildHistoryResultRecoveryDraft(targetSource, {
+		content: "Rebuilt without target", type: "workflow", scope: "project",
+	});
+	const targetCoordinator = new MemoryMutationCoordinator({ store: targetOnly.store, lock: new SerialMemoryMutationLock() });
+	const targetChangeSet = targetCoordinator.createDraft([{
+		kind: "recover-history-result",
+		jobId: targetDraft.jobId,
+		operationId: targetDraft.operationId,
+		proposalFingerprint: targetDraft.proposalFingerprint,
+		content: targetDraft.content,
+		type: targetDraft.type,
+		scope: targetDraft.scope,
+	}], "manual-ui");
+	assert.equal((await confirmAndCommit(targetCoordinator, targetChangeSet.id)).status, "committed");
+	assert.equal(targetOnly.project.listPendingCandidates()[0]?.targetMemoryId, undefined);
+});
 
 test("draft captures before state and normal confirmation commits exactly once", async (t) => {
 	const { project, coordinator } = coordinatorFixture();

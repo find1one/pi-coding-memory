@@ -38,6 +38,11 @@ const validOperations: readonly MemoryManagementOperation[] = [
 		kind: "replace-memory", scope: "project", memoryId: "memory-1",
 		replacementScope: "project", replacementMemoryId: "memory-2",
 	},
+	{
+		kind: "recover-history-result", jobId: "job-1", operationId: "operation-1",
+		proposalFingerprint: "proposal-fingerprint-1", content: "Nebula uses FastAPI",
+		type: "architecture_decision", scope: "project",
+	},
 ];
 
 const memory: MemoryRecord = {
@@ -144,4 +149,31 @@ test("Memory LLM creation becomes a Candidate proposal and previews stay structu
 	assert.deepEqual(preview.before, buildMemorySnapshot(memory).value);
 	assert.deepEqual(preview.after, { ...buildMemorySnapshot(memory).value, content: "Run all tests" });
 	assert.equal(Object.isFrozen(preview.after), true);
+});
+
+test("recover-history-result is closed, Candidate-only, and normally risky in either scope", () => {
+	const operation = parseMemoryManagementOperation({
+		kind: "recover-history-result",
+		jobId: "job-1",
+		operationId: "op-1",
+		proposalFingerprint: "fp-1",
+		content: "Nebula uses FastAPI",
+		type: "architecture_decision",
+		scope: "project",
+	});
+	assert.equal(operation.kind, "recover-history-result");
+	assert.throws(() => parseMemoryManagementOperation({ ...operation, evidenceEntryIds: ["entry-1"] }), /unexpected/iu);
+	assert.throws(() => parseMemoryManagementOperation({ ...operation, targetMemoryId: "memory-1" }), /unexpected/iu);
+	assert.throws(() => parseMemoryManagementOperation({ ...operation, confidence: 0.9 }), /unexpected/iu);
+	const preview = buildOperationPreview(operation);
+	assert.equal(preview.summary, "Recover Ignored/Rejected result as project Candidate");
+	assert.deepEqual(preview.after, {
+		content: "Nebula uses FastAPI",
+		proposedScope: "project",
+		proposedType: "architecture_decision",
+		status: "pending",
+	});
+	assert.equal(classifyMemoryChangeRisk([operation], []), "normal");
+	assert.equal(classifyMemoryChangeRisk([{ ...operation, scope: "global" }], []), "normal");
+	assert.deepEqual(normalizeOperationForCreator(operation, "memory-llm"), operation);
 });

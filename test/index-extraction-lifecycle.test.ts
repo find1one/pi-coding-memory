@@ -3,8 +3,10 @@ import test from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { createCodingMemoryExtension } from "../extensions/coding-memory/index.ts";
+import { showMemoryManager } from "../extensions/coding-memory/memory-manager.ts";
 import { MemoryAssistant } from "../extensions/coding-memory/management/memory-assistant.ts";
-import { createTestMemoryStore } from "./helpers.ts";
+import { MemoryMutationCoordinator, SerialMemoryMutationLock } from "../extensions/coding-memory/management/mutation-coordinator.ts";
+import { createHistoryResultFixture, createTestMemoryStore } from "./helpers.ts";
 
 function assistant(id: string, parentId: string, text: string): SessionEntry {
 	return {
@@ -129,7 +131,7 @@ test("Extraction history keeps the Job detail open when its Artifact was deleted
 	assert.equal(app.notifications.includes("Artifact 已不存在"), true);
 });
 
-test("ignored Extraction results expand typed operation metadata without opening an Artifact", async (t) => {
+test("ignored Extraction results open the safe recovery page without exposing evidence", async (t) => {
 	initTheme("dark");
 	const project = createTestMemoryStore();
 	const app = harness({ captureRenders: true, customInputs: [["\n", "\n", "\n", "\x1b", "\x1b", "\x1b"]] });
@@ -151,9 +153,69 @@ test("ignored Extraction results expand typed operation metadata without opening
 	await app.commands.get("memory")?.("", app.context);
 
 	assert.match(app.renders[2]!, /Ignored/u);
-	assert.match(app.renders[3]!, /Operation.*ignore/su);
-	assert.match(app.renders[3]!, /Evidence Entry IDs/u);
+	assert.match(app.renders[3]!, /整理结果 · Ignored/u);
+	assert.match(app.renders[3]!, /Operation.*proposal 0/su);
+	assert.match(app.renders[3]!, /基于此内容新建 Candidate/u);
+	assert.doesNotMatch(app.renders[3]!, /Evidence Entry IDs|u-ignore/u);
 	assert.equal(app.notifications.includes("Artifact 已不存在"), false);
+});
+
+test("history result copy reports injected clipboard success and failure", async (t) => {
+	initTheme("dark");
+	for (const fails of [false, true]) {
+		const value = createHistoryResultFixture({
+			resultKind: "ignored",
+			decisionCode: "project-state",
+			proposal: {
+				action: "create", type: "project_state", scope: "project", content: "Nebula uses FastAPI",
+				evidenceEntryIds: ["entry-1"], confidence: 0.9, rationale: "state",
+			},
+		});
+		t.after(value.close);
+		const app = harness({ customInputs: [["j", "\n"], ["\x1b", "\x1b", "\x1b", "\x1b"]] });
+		const coordinator = new MemoryMutationCoordinator({ store: value.store, lock: new SerialMemoryMutationLock() });
+		const copied: string[] = [];
+		await showMemoryManager({
+			store: value.store,
+			coordinator,
+			ctx: app.context as never,
+			source: { sessionId: "manager-copy" },
+			initialPage: "history-result",
+			copyText: async (text) => {
+				if (fails) throw new Error("clipboard unavailable");
+				copied.push(text);
+			},
+		});
+		assert.deepEqual(copied, fails ? [] : ["Nebula uses FastAPI"]);
+		assert.equal(app.notifications.includes(fails ? "复制失败" : "已复制整理结果内容"), true);
+	}
+});
+
+test("history recovery form cancellation creates no Candidate or ChangeSet", async (t) => {
+	initTheme("dark");
+	const value = createHistoryResultFixture({
+		resultKind: "rejected",
+		decisionCode: "invalid-source",
+		proposal: {
+			action: "create", type: "workflow", scope: "project", content: "Rebuild this workflow",
+			evidenceEntryIds: ["missing-entry"], confidence: 0.9, rationale: "source missing",
+		},
+	});
+	t.after(value.close);
+	const app = harness({ customInputs: [["\n"], ["\x1b", "\x1b", "\x1b", "\x1b"]] });
+	app.context.ui.input = async () => undefined as never;
+	const coordinator = new MemoryMutationCoordinator({ store: value.store, lock: new SerialMemoryMutationLock() });
+
+	await showMemoryManager({
+		store: value.store,
+		coordinator,
+		ctx: app.context as never,
+		source: { sessionId: "manager-cancel" },
+		initialPage: "history-result",
+	});
+
+	assert.equal(value.project.listPendingCandidates().length, 0);
+	assert.equal(value.project.listMemoryChangeSets().length, 0);
 });
 
 test("history read failure is redacted and does not block the Memory manager", async (t) => {

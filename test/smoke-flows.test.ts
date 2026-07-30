@@ -10,6 +10,10 @@ const sources = {
 	extractor: readFileSync(new URL("./memory-extractor-v2.test.ts", import.meta.url), "utf8"),
 	assistant: readFileSync(new URL("./memory-assistant.test.ts", import.meta.url), "utf8"),
 	faults: readFileSync(new URL("./extraction-result-commit.test.ts", import.meta.url), "utf8"),
+	historyRecovery: readFileSync(new URL("./workflow-integration.test.ts", import.meta.url), "utf8"),
+	historyUi: readFileSync(new URL("./index-extraction-lifecycle.test.ts", import.meta.url), "utf8"),
+	safetyProperties: readFileSync(new URL("./random-workflow.property.test.ts", import.meta.url), "utf8"),
+	migrationV11: readFileSync(new URL("./schema-v11-migration.test.ts", import.meta.url), "utf8"),
 };
 
 test("the release smoke matrix remains backed by executable product-flow cases", () => {
@@ -27,6 +31,10 @@ test("the release smoke matrix remains backed by executable product-flow cases",
 		["missing model/auth", "extractor", /fails clearly for model, auth, abort, provider/u],
 		["LLM timeout", "assistant", /enforces iteration, output, timeout, concurrency/u],
 		["SQLite fault rollback", "faults", /fault after Extraction effects rolls back every artifact and cursor/u],
+		["Ignored result recovery and acceptance", "historyRecovery", /automatic Ignore can be confirmed through Candidate acceptance without rewriting its source operation/u],
+		["Ignored result safe UI", "historyUi", /ignored Extraction results open the safe recovery page without exposing evidence/u],
+		["recovery safety properties", "safetyProperties", /history recoveries are monotonic, immutable, retrieval-isolated, and excerpt-safe/u],
+		["populated schema v11 rehearsal", "migrationV11", /populated v10 rehearsal preserves artifact counts and hashes through v11/u],
 	];
 	for (const [flow, source, pattern] of matrix) assert.match(sources[source], pattern, flow);
 });

@@ -10,6 +10,7 @@ import {
 import type { EvidenceBundle } from "./evidence-bundle.ts";
 
 export const MAX_MEMORY_OPERATION_PROPOSALS = 20;
+export const MAX_MEMORY_OPERATION_CONTENT_CODE_POINTS = 2_000;
 
 export const MEMORY_EXTRACTION_SYSTEM_PROMPT_V2 = `You extract durable memory operations from a bounded Evidence Bundle.
 
@@ -105,7 +106,11 @@ function exactFields(raw: Record<string, unknown>, expected: readonly string[]):
 function boundedString(value: unknown, maximum: number): string | undefined {
 	if (typeof value !== "string") return undefined;
 	const normalized = value.trim();
-	return normalized && normalized.length <= maximum ? normalized : undefined;
+	return normalized && [...normalized].length <= maximum ? normalized : undefined;
+}
+
+export function boundedMemoryOperationContent(value: unknown): string | undefined {
+	return boundedString(value, MAX_MEMORY_OPERATION_CONTENT_CODE_POINTS);
 }
 
 function evidenceIds(value: unknown, allowed: ReadonlySet<string>): readonly string[] | undefined {
@@ -156,7 +161,7 @@ function normalizeProposal(
 	if (!refs) return reject(proposalIndex, "invalid-evidence-refs");
 
 	if (item.action === "create") {
-		const content = boundedString(item.content, 2_000);
+		const content = boundedMemoryOperationContent(item.content);
 		const rationale = boundedString(item.rationale, 500);
 		if (
 			typeof item.type !== "string" || !isMemoryType(item.type) ||
@@ -190,7 +195,7 @@ function normalizeProposal(
 	if (item.action === "reinforce") {
 		return Object.freeze({ action: "reinforce", targetMemoryId, evidenceEntryIds: refs, rationale });
 	}
-	const content = boundedString(item.content, 2_000);
+	const content = boundedMemoryOperationContent(item.content);
 	return content
 		? Object.freeze({ action: "supersede", targetMemoryId, content, evidenceEntryIds: refs, rationale })
 		: reject(proposalIndex, "invalid-field");

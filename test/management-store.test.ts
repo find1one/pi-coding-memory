@@ -284,7 +284,7 @@ test("stale expectations, illegal transitions, and invalid audit input are atomi
 	assert.equal(store.listAudit("change-1").length, 1);
 });
 
-test("MemoryStore migrates through v10 and delegates ChangeSet persistence on its connection", (t) => {
+test("MemoryStore migrates through v11 and delegates ChangeSet persistence on its connection", (t) => {
 	let nextId = 0;
 	const store = new MemoryStore("/tmp/management-store-delegate", {
 		databasePath: ":memory:",
@@ -292,7 +292,7 @@ test("MemoryStore migrates through v10 and delegates ChangeSet persistence on it
 		createId: (prefix) => `${prefix}-${++nextId}`,
 	});
 	t.after(() => store.close());
-	assert.equal(store.getSchemaVersion(), 10);
+	assert.equal(store.getSchemaVersion(), 11);
 	const created = store.createMemoryChangeSet(input({ id: undefined }));
 	assert.equal(created.id, "mcs-1");
 	assert.deepEqual(store.getMemoryChangeSet(created.id), created);
@@ -308,15 +308,15 @@ test("MemoryStore migrates through v10 and delegates ChangeSet persistence on it
 });
 
 test("MemoryStore rejects newer schemas and closes management access", (t) => {
-	const directory = mkdtempSync(join(tmpdir(), "pi-memory-v11-"));
+	const directory = mkdtempSync(join(tmpdir(), "pi-memory-v12-"));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	const databasePath = join(directory, "memory.sqlite3");
 	const newer = new DatabaseSync(databasePath);
-	newer.exec("PRAGMA user_version = 11");
+	newer.exec("PRAGMA user_version = 12");
 	newer.close();
 	assert.throws(
 		() => new MemoryStore("/workspace/example", { databasePath }),
-		/newer than supported schema 10/iu,
+		/newer than supported schema 11/iu,
 	);
 
 	const store = new MemoryStore("/workspace/example", { databasePath: ":memory:" });
