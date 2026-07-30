@@ -6,6 +6,7 @@ import { DEFAULT_TOKEN_BUDGET, isMemoryTokenBudget, type MemoryTokenBudget } fro
 import { candidateFingerprint, reinforceCandidateFingerprint } from "./candidate-consolidator.ts";
 import {
 	ExtractionStore,
+	type ExtractionJob,
 	type ExtractionJobIdentity,
 	type ExtractionOperationCommit,
 } from "./storage/extraction-store.ts";
@@ -71,6 +72,13 @@ export interface MemoryRecord {
 export interface MemorySource {
 	sessionId?: string;
 	entryId?: string;
+}
+
+export interface TrustedExtractionHistoryRecoveryRecord {
+	readonly job: ExtractionJob;
+	readonly operation: ExtractionOperationCommit;
+	readonly proposalPresent: boolean;
+	readonly proposal?: unknown;
 }
 
 export interface AddMemoryInput {
@@ -1793,6 +1801,25 @@ export class MemoryStore {
 
 	listExtractionOperations(jobId?: string) {
 		return this.extractionStore.listOperations(jobId);
+	}
+
+	getTrustedExtractionHistoryRecoveryRecord(
+		jobId: string,
+		operationId: string,
+	): TrustedExtractionHistoryRecoveryRecord | undefined {
+		const job = this.extractionStore.getJob(jobId);
+		if (!job) return undefined;
+		const operation = this.extractionStore.listOperations(jobId)
+			.find((value) => value.operationId === operationId);
+		if (!operation) return undefined;
+		const proposals = job.normalizedProposals;
+		const proposalPresent = Boolean(proposals && Object.hasOwn(proposals, operation.proposalIndex));
+		return Object.freeze({
+			job,
+			operation,
+			proposalPresent,
+			...(proposalPresent ? { proposal: proposals![operation.proposalIndex] } : {}),
+		});
 	}
 
 	listArtifactExtractionOperations(artifactId: string): readonly MemoryArtifactExtractionOperation[] {

@@ -450,6 +450,10 @@ export class ScopedMemoryStore {
 		return this.buildExtractionHistory(jobId);
 	}
 
+	getTrustedExtractionHistoryRecoveryRecord(jobId: string, operationId: string) {
+		return this.project.getTrustedExtractionHistoryRecoveryRecord(jobId, operationId);
+	}
+
 	listExtractionOperations(jobId?: string) {
 		return this.project.listExtractionOperations(jobId);
 	}

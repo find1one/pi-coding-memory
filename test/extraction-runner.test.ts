@@ -6,6 +6,7 @@ import type { ExtractionTask } from "../extensions/coding-memory/domain/task-typ
 import { ExtractionRunner } from "../extensions/coding-memory/extraction/extraction-runner.ts";
 import { SerialMemoryMutationLock, type MemoryMutationLock } from "../extensions/coding-memory/management/mutation-coordinator.ts";
 import { ScopedMemoryStore } from "../extensions/coding-memory/scoped-memory-store.ts";
+import { extractionProposalFingerprint } from "../extensions/coding-memory/storage/extraction-store.ts";
 import { MemoryTaskScheduler } from "../extensions/coding-memory/workflow/task-scheduler.ts";
 import { createTestMemoryStore } from "./helpers.ts";
 
@@ -123,7 +124,7 @@ test("first run commits Active Memory and progress; identical replay skips LLM a
 });
 
 test("Extraction persists exact Policy decision codes for ignored and rejected results", async (t) => {
-	const { project, runner } = fixture(async () => ({ proposals: [
+	const proposals = [
 		{
 			action: "create", type: "project_state", scope: "project", content: "Nebula uses FastAPI",
 			evidenceEntryIds: ["e1"], confidence: 0.9, rationale: "current project state",
@@ -132,16 +133,18 @@ test("Extraction persists exact Policy decision codes for ignored and rejected r
 			action: "create", type: "workflow", scope: "project", content: "Run missing verification",
 			evidenceEntryIds: ["missing"], confidence: 0.9, rationale: "invalid source",
 		},
-	], rejects: [] }));
+	] as const;
+	const { project, runner } = fixture(async () => ({ proposals, rejects: [] }));
 	t.after(() => project.close());
 	const result = await runner.run(task(), new AbortController().signal);
 	assert.equal(result.status, "committed");
 	assert.deepEqual(project.listExtractionOperations(result.jobId).map((operation) => ({
 		resultKind: operation.resultKind,
 		decisionCode: operation.decisionCode,
+		proposalFingerprint: operation.proposalFingerprint,
 	})), [
-		{ resultKind: "ignored", decisionCode: "project-state" },
-		{ resultKind: "rejected", decisionCode: "invalid-source" },
+		{ resultKind: "ignored", decisionCode: "project-state", proposalFingerprint: extractionProposalFingerprint(proposals[0]) },
+		{ resultKind: "rejected", decisionCode: "invalid-source", proposalFingerprint: extractionProposalFingerprint(proposals[1]) },
 	]);
 });
 

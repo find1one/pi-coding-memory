@@ -118,6 +118,12 @@ interface OperationRow {
 
 const MAX_PROPOSAL_JSON_CHARACTERS = 1_000_000;
 
+export function extractionProposalFingerprint(value: unknown): string {
+	const serialized = JSON.stringify(value);
+	if (serialized === undefined) throw new TypeError("Extraction proposal must be JSON-serializable");
+	return createHash("sha256").update(serialized).digest("hex");
+}
+
 function required(value: string, label: string): string {
 	const normalized = value.trim();
 	if (!normalized) throw new TypeError(`${label} must be non-empty`);
