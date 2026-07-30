@@ -26,6 +26,10 @@ import { collectCompletedUserTurns, indexSessionBranch, resolveExtractionRange, 
 import type { CapsuleTask, ExtractionTask, MemoryTask, SkipTask, TaskRangeRef } from "./domain/task-types.ts";
 import { deriveTriggerIntent, type ManualExtractionScope } from "./domain/trigger-rules.ts";
 import { ExtractionRunner } from "./extraction/extraction-runner.ts";
+import {
+	extractionCompletionMessage,
+	summarizeExtractionHistory,
+} from "./extraction/extraction-history.ts";
 import { extractMemoryOperations, type ParsedMemoryOperations } from "./extraction/memory-extractor.ts";
 import {
 	createAuditEntryData,
@@ -425,7 +429,22 @@ export function createCodingMemoryExtension(dependencies: CodingMemoryRuntimeDep
 			if (!intent) return;
 			const results = await enqueueTasks(state, tasksFromIntent({ intent, branch, progress, factory: { createId: createTaskId } }).tasks);
 			const failed = results.find((result) => result.status !== "completed");
-			ctx.ui.notify(failed ? `Memory 整理失败：${failed.code ?? failed.status}` : "Memory 整理已完成", failed ? "warning" : "info");
+			if (failed) {
+				ctx.ui.notify(`Memory 整理失败：${failed.code ?? failed.status}`, "warning");
+				return;
+			}
+			const committedJobIds = [...new Set(results.flatMap((result) => result.committedJobIds ?? []))];
+			const history = committedJobIds.flatMap((jobId) => {
+				const item = state.store.getExtractionHistoryItem(jobId);
+				return item ? [item] : [];
+			});
+			const operationCount = new Set(
+				history.flatMap((item) => item.results.map((result) => result.operationId)),
+			).size;
+			ctx.ui.notify(
+				extractionCompletionMessage(summarizeExtractionHistory(history), operationCount),
+				"info",
+			);
 		};
 
 		const branchForMemory = (state: RuntimeState, branchScoped: boolean): string | undefined => {

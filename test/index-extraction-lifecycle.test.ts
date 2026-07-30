@@ -422,6 +422,73 @@ test("manual current extraction uses manual-review Policy and creates only Candi
 	assert.equal(project.listMemories().length, 0);
 	assert.equal(project.listPendingCandidates().length, 1);
 	assert.equal(project.getExtractionProgress("s1", "root")?.processedThroughSequence, 1);
+	assert.equal(app.notifications.at(-1), "整理完成：Candidate 1");
+});
+
+test("manual Extraction notification distinguishes empty and mixed typed results", async () => {
+	for (const scenario of ["empty", "mixed"] as const) {
+		const project = createTestMemoryStore();
+		const app = harness();
+		createCodingMemoryExtension({
+			createProjectStore: () => project,
+			createGlobalStore: () => undefined,
+			extract: async () => scenario === "empty" ? { proposals: [], rejects: [] } : ({ proposals: [
+				{
+					action: "create", type: "workflow", scope: "project", content: "Run tests",
+					evidenceEntryIds: ["u-notify"], confidence: 0.9, rationale: "durable",
+				},
+				{ action: "ignore", reason: "transient", evidenceEntryIds: ["u-notify"] },
+				{
+					action: "create", type: "general", scope: "project", content: "invalid source",
+					evidenceEntryIds: ["missing-entry"], confidence: 0.8, rationale: "invalid",
+				},
+			], rejects: [] } as never),
+		})(app.pi as never);
+		await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+		app.entries.push({
+			type: "message", id: "u-notify", parentId: null, timestamp: "2026-07-29T00:00:00.000Z",
+			message: { role: "user", content: "notification source", timestamp: 1 },
+		});
+		app.entries.push(assistant("a-notify", "u-notify", "ack"));
+		await app.commands.get("memory")?.("extract current", app.context);
+		assert.equal(app.notifications.at(-1), scenario === "empty"
+			? "整理完成：未发现适合长期保存的信息"
+			: "整理完成：Candidate 1 · Ignored 1 · Rejected 1");
+		await app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context);
+	}
+});
+
+test("manual Extraction notification aggregates only committed split child Jobs", async (t) => {
+	const project = createTestMemoryStore();
+	const app = harness();
+	createCodingMemoryExtension({
+		createProjectStore: () => project,
+		createGlobalStore: () => undefined,
+		extract: async (_ctx, bundle) => {
+			if (bundle.range.startEntryId === "u-split-1" && bundle.range.endEntryId === "a-split-4") {
+				throw new Error("batch too large");
+			}
+			return { proposals: [{
+				action: "create", type: "general", scope: "project",
+				content: `Remember ${bundle.range.startEntryId}`,
+				evidenceEntryIds: [bundle.range.startEntryId], confidence: 0.9, rationale: "split child",
+			}], rejects: [] };
+		},
+	})(app.pi as never);
+	t.after(async () => app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context));
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	for (let turn = 1; turn <= 4; turn += 1) {
+		const parentId = app.entries.at(-1)?.id ?? null;
+		const userId = `u-split-${turn}`;
+		app.entries.push({
+			type: "message", id: userId, parentId, timestamp: "2026-07-29T00:00:00.000Z",
+			message: { role: "user", content: `split request ${turn}`, timestamp: 1 },
+		});
+		app.entries.push(assistant(`a-split-${turn}`, userId, `split answer ${turn}`));
+	}
+	await app.commands.get("memory")?.("extract all", app.context);
+	assert.equal(app.notifications.at(-1), "整理完成：Candidate 2");
+	assert.equal(project.listRecentSessionExtractionJobs().filter((item) => item.status === "committed").length, 2);
 });
 
 test("selected range can explicitly Skip a preceding gap without storing its content", async (t) => {
@@ -512,6 +579,7 @@ test("manual recent and all command scopes use the shared Runner", async () => {
 		assert.equal(calls, 1);
 		assert.equal(project.listRecentExtractionJobs()[0]?.mode, "manual-review");
 		assert.equal(project.getExtractionProgress("s1", "root")?.processedThroughSequence, 3);
+		assert.equal(app.notifications.at(-1), "整理完成：未发现适合长期保存的信息");
 		await app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context);
 	}
 });
