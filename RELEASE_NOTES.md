@@ -17,6 +17,8 @@ This release replaces per-answer suggestion capture with an evidence-backed, rec
 - Retry, whole-turn split, process-interruption recovery, bounded shutdown, unified diagnostics, and SQLite fault rollback are now part of the supported workflow.
 - `/memory` now has a selectable recent-Extraction entry, a bounded history of the latest 20 Session Extraction Jobs, and per-Job Attempt/result details. Successful empty Jobs explicitly explain that the Memory LLM proposed nothing suitable for long-term storage.
 - Extraction result previews are secret-redacted and limited to 120 Unicode code points. Enter opens an available Memory or pending Candidate Artifact; ignored/rejected results expand typed metadata without exposing raw Session or Evidence bodies, and missing Artifacts degrade safely.
+- Enter on an Ignored or Rejected row now opens an actionable Result page. Ignored `create` results can become prefilled Candidates; Rejected results rebuild Candidates without inheriting original target authority or Evidence.
+- A `secret-detected` Result hides its source, cannot be copied, and offers only a blank Candidate form. Every recovered result remains Candidate-only until separately accepted, so it cannot participate in Retrieval early.
 - Manual Extraction completion notifications now report Active/Candidate/Evidence/Ignored/Rejected counts, or explicitly report an empty durable-memory result. Recovery splits are summarized from the exact committed child Job IDs rather than guessed from recent history.
 
 ### Removed behavior
@@ -27,7 +29,8 @@ This release replaces per-answer suggestion capture with an evidence-backed, rec
 
 ### Storage and compatibility
 
-- Existing schema v1–v6 databases migrate forward through schema v10 without inventing Cursor, Job, ChangeSet, Evidence, or Capsule lineage.
+- Existing schema v1–v6 databases migrate forward through schema v11 without inventing Cursor, Job, ChangeSet, Evidence, Capsule lineage, or decision reasons for legacy operations.
+- Schema v11 stores exact decision codes for new Ignored and Rejected operations. Legacy rows retain a nullable code and display a generic reason instead of an inferred historical decision.
 - Current Extraction uses typed Job/Attempt/Operation/Progress records. Management-created Candidates use cursor-neutral `manual-review` Jobs without fake LLM Attempts.
 - Project data remains at `<project>/.pi/memory/memory.sqlite3`; global data remains under the configured Pi agent directory at `memory/memory.sqlite3`.
 - Stop Pi before a filesystem backup or restore. Copy `memory.sqlite3` together with any matching `memory.sqlite3-wal` and `memory.sqlite3-shm` files.
@@ -45,4 +48,4 @@ The old `startExtractionRun`, `restartExtractionRun`, `finishExtractionRun`, leg
 
 ### Verification
 
-The reproducible final acceptance record is [`docs/releases/2026-07-30-memory-management-system-acceptance.md`](docs/releases/2026-07-30-memory-management-system-acceptance.md). The post-acceptance Extraction History verification is recorded in [`docs/releases/2026-07-30-extraction-history-visualization.md`](docs/releases/2026-07-30-extraction-history-visualization.md).
+The reproducible final acceptance record is [`docs/releases/2026-07-30-memory-management-system-acceptance.md`](docs/releases/2026-07-30-memory-management-system-acceptance.md). Extraction History visualization is verified in [`docs/releases/2026-07-30-extraction-history-visualization.md`](docs/releases/2026-07-30-extraction-history-visualization.md), and Ignored/Rejected result recovery is verified in [`docs/releases/2026-07-30-extraction-history-result-recovery.md`](docs/releases/2026-07-30-extraction-history-result-recovery.md).

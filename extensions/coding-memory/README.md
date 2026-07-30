@@ -31,6 +31,18 @@ Run `/memory` for the interactive manager. It shows:
 
 The manager supports search, filtering, pin/disable/supersede/move/delete actions, a shared retrieval token budget, and Candidate review. `T` toggles five-turn automatic extraction; `B` selects 2,000, 4,000 or 6,000 injected tokens.
 
+### Recover an Ignored or Rejected result
+
+Open Recent Extraction, select a Job, then press Enter on an Ignored or Rejected row to open its actionable Result page. Safe displayed text can be copied through Pi's clipboard integration.
+
+- A complete Ignored `create` result with a current decision code can become a prefilled Candidate.
+- A Rejected result can only rebuild a Candidate after the user re-enters or confirms safe content, type, and scope. The new Candidate does not inherit the rejected operation's target authority or Evidence Entry IDs.
+- A `secret-detected` result displays only a hidden-content notice, has no copy action, and opens only an empty Candidate form; no rejected source text is prefilled.
+- Recovery creates a pending Candidate, never Active Memory. The user must separately accept that Candidate before it can participate in Retrieval.
+- Confirmed Skip results cannot be copied or recovered. Returning through Candidate → Result → Job → History preserves the navigation path.
+
+Schema v11 adds nullable decision codes to Extraction Operations. New Ignored and Rejected results store the exact local Policy or typed-operation validation decision. Rows migrated from older schemas do not receive an invented code, so their Result page shows a generic legacy reason and uses conservative recovery classification rather than direct restoration.
+
 `C` opens Memory Assistant. Its conversation is isolated from the main Session and is not Extraction or Capsule input. The assistant emits only a closed set of typed operations. Mutations become immutable ChangeSets with previews, confirmation level, stale-state checks and audit; raw SQL, Cursor mutation and unrestricted Capsule mutation are unavailable.
 
 Manual extraction uses the same pipeline and always applies `manual-review` Policy:
@@ -74,7 +86,7 @@ Memory types are `general`, `architecture_decision`, `technical_constraint`, `fa
 
 Active memories are restricted by project/global scope and optional Git branch. Pinned memories rank first; other memories require explicit keyword or SQLite FTS5 trigram matches. Complete records share one project-level token budget and are injected ephemerally through Pi's `context` event. Each non-empty injection creates an immutable SQLite snapshot audit and a Pi custom audit entry.
 
-Project data lives at `<project>/.pi/memory/memory.sqlite3`; global data uses the configured Pi agent directory under `memory/memory.sqlite3`. SQLite enables WAL, foreign keys and a three-second busy timeout. Existing v1–v6 databases migrate through schema v10 without inventing extraction progress, typed Jobs, ChangeSets or Capsules. Historical extraction-run tables remain read-only migration/audit compatibility data; current writes use typed Job/Attempt/Operation lineage.
+Project data lives at `<project>/.pi/memory/memory.sqlite3`; global data uses the configured Pi agent directory under `memory/memory.sqlite3`. SQLite enables WAL, foreign keys and a three-second busy timeout. Existing v1–v6 databases migrate through schema v11 without inventing extraction progress, typed Jobs, ChangeSets, Capsules, or decision reasons for legacy operations. Historical extraction-run tables remain read-only migration/audit compatibility data; current writes use typed Job/Attempt/Operation lineage.
 
 Candidate evidence expires after seven days and the pending queue is bounded. Secret detection is defense in depth, not a guarantee: do not put credentials in conversations or memories, and decide explicitly whether `.pi/memory/` should be ignored or version-controlled.
 
