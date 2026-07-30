@@ -15,9 +15,31 @@ import {
 	extractionDiagnosticMarkdown,
 	extractionHistoryDetailMarkdown,
 	extractionHistoryListMarkdown,
+	extractionHistoryResultMarkdown,
 	managerListMarkdown,
 	memoryAssistantMarkdown,
 } from "../extensions/coding-memory/memory-manager-markdown.ts";
+
+function recoverableHistoryResult(overrides: Partial<ExtractionHistoryItem["results"][number]> = {}): ExtractionHistoryItem["results"][number] {
+	return {
+		proposalIndex: 4,
+		operationId: "operation-recovery",
+		proposalFingerprint: "proposal-recovery",
+		resultKind: "ignored",
+		operationType: "ignore",
+		decisionCode: "project-state",
+		proposal: {
+			action: "create", type: "project_state", scope: "project", content: "Nebula uses FastAPI",
+			confidence: 0.9, rationale: "project state",
+		},
+		recoverability: "direct-candidate",
+		copyable: true,
+		artifactAvailable: false,
+		preview: "Nebula uses FastAPI",
+		evidenceEntryIds: ["entry-must-not-render"],
+		...overrides,
+	};
+}
 
 const progress: ExtractionProgress = {
 	sessionId: "s1", branchId: "root", processedThroughEntryId: "e4", processedThroughSequence: 3,
@@ -122,6 +144,33 @@ test("history list is bounded to twenty and detail explains artifacts, empty res
 	assert.match(retryDetail, /Attempt 2.*llm\\-succeeded/u);
 	const skipped = historyItem({ pipelineVersion: "memory-skip-v1", normalizedProposals: [] });
 	assert.match(extractionHistoryListMarkdown([skipped], 0), /已确认跳过/u);
+});
+
+test("history result page renders safe recovery and copy actions", () => {
+	const markdown = extractionHistoryResultMarkdown(recoverableHistoryResult(), 0);
+	assert.match(markdown, /整理结果 · Ignored/u);
+	assert.match(markdown, /Nebula uses FastAPI/u);
+	assert.match(markdown, /原因：.*project-state/u);
+	assert.match(markdown, /> \*\*转为 Candidate\*\*/u);
+	assert.match(markdown, /复制内容/u);
+	assert.match(markdown, /返回/u);
+	assert.doesNotMatch(markdown, /Evidence Entry IDs|entry-must-not-render|target|authority/iu);
+});
+
+test("history result page renders legacy, rejected, and secret states without unsafe actions", () => {
+	const legacy = extractionHistoryResultMarkdown(recoverableHistoryResult({
+		resultKind: "rejected", decisionCode: undefined, recoverability: "rebuild-candidate",
+	}), 0);
+	assert.match(legacy, /整理结果 · Rejected/u);
+	assert.match(legacy, /旧记录未保存精确原因/u);
+	assert.match(legacy, /基于此内容新建 Candidate/u);
+
+	const secret = extractionHistoryResultMarkdown(recoverableHistoryResult({
+		resultKind: "rejected", decisionCode: "secret-detected", proposal: undefined,
+		recoverability: "blank-candidate", copyable: false, preview: "内容因安全检测已隐藏",
+	}), 0);
+	assert.match(secret, /新建空白 Candidate/u);
+	assert.doesNotMatch(secret, /复制内容|sk-/u);
 });
 
 test("manager markdown reports Progress, Job, Attempt, Active, and Candidate state", () => {

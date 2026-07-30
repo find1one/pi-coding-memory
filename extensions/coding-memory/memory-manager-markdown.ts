@@ -246,6 +246,40 @@ export function extractionHistoryDetailMarkdown(
 	return lines.join("\n");
 }
 
+export function extractionHistoryResultActions(result: ExtractionHistoryResult): readonly string[] {
+	const actions: string[] = [];
+	if (result.recoverability === "direct-candidate") actions.push("转为 Candidate");
+	else if (result.recoverability === "rebuild-candidate") actions.push("基于此内容新建 Candidate");
+	else if (result.recoverability === "blank-candidate") actions.push("新建空白 Candidate");
+	if (result.copyable && result.recoverability !== "none") actions.push("复制内容");
+	actions.push("返回");
+	return actions;
+}
+
+export function extractionHistoryResultMarkdown(
+	result: ExtractionHistoryResult | undefined,
+	selectedActionIndex: number,
+): string {
+	if (!result || (result.resultKind !== "ignored" && result.resultKind !== "rejected")) {
+		return "# 整理结果\n\n这条整理结果已不存在。按 `Esc` 返回。";
+	}
+	const kind = result.resultKind === "ignored" ? "Ignored" : "Rejected";
+	const reason = result.decisionCode ?? "旧记录未保存精确原因";
+	const lines = [
+		`# 整理结果 · ${kind}`,
+		"",
+		escapeMemoryMarkdown(result.preview),
+		"",
+		`- **原因：** ${reason}`,
+		`- **Operation：** \`${escapeMemoryMarkdown(result.operationId)}\` · proposal ${result.proposalIndex}`,
+		"",
+	];
+	for (const [index, action] of extractionHistoryResultActions(result).entries()) {
+		lines.push(index === selectedActionIndex ? `> **${action}**` : `- ${action}`);
+	}
+	return lines.join("\n");
+}
+
 export function memoryAssistantMarkdown(input: {
 	readonly transcript: readonly MemoryAssistantTranscriptEntry[];
 	readonly available: boolean;

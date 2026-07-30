@@ -129,7 +129,7 @@ test("Extraction history keeps the Job detail open when its Artifact was deleted
 	assert.equal(app.notifications.includes("Artifact 已不存在"), true);
 });
 
-test("ignored Extraction results expand typed operation metadata without opening an Artifact", async (t) => {
+test("ignored Extraction results open the safe recovery page without exposing evidence", async (t) => {
 	initTheme("dark");
 	const project = createTestMemoryStore();
 	const app = harness({ captureRenders: true, customInputs: [["\n", "\n", "\n", "\x1b", "\x1b", "\x1b"]] });
@@ -151,8 +151,10 @@ test("ignored Extraction results expand typed operation metadata without opening
 	await app.commands.get("memory")?.("", app.context);
 
 	assert.match(app.renders[2]!, /Ignored/u);
-	assert.match(app.renders[3]!, /Operation.*ignore/su);
-	assert.match(app.renders[3]!, /Evidence Entry IDs/u);
+	assert.match(app.renders[3]!, /整理结果 · Ignored/u);
+	assert.match(app.renders[3]!, /Operation.*proposal 0/su);
+	assert.match(app.renders[3]!, /基于此内容新建 Candidate/u);
+	assert.doesNotMatch(app.renders[3]!, /Evidence Entry IDs|u-ignore/u);
 	assert.equal(app.notifications.includes("Artifact 已不存在"), false);
 });
 

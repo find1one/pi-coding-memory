@@ -1,5 +1,5 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
+import { copyToClipboard, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Key, Markdown, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { redactLikelySecrets } from "./candidate-consolidator.ts";
 import {
@@ -7,6 +7,8 @@ import {
 	extractionDiagnosticMarkdown,
 	extractionHistoryDetailMarkdown,
 	extractionHistoryListMarkdown,
+	extractionHistoryResultActions,
+	extractionHistoryResultMarkdown,
 	managerListMarkdown,
 	queuedCandidateReviewMarkdown,
 	recentSuggestionPickerMarkdown,
@@ -15,6 +17,7 @@ import {
 	tokenBudgetMarkdown,
 	memoryAssistantMarkdown,
 } from "./memory-manager-markdown.ts";
+import type { ExtractionHistoryResult } from "./extraction/extraction-history.ts";
 import {
 	buildManagerRows,
 	candidateRowKey,
@@ -64,7 +67,8 @@ type ManagerPage =
 	| "chat"
 	| "help"
 	| "history"
-	| "history-detail";
+	| "history-detail"
+	| "history-result";
 
 interface ManagerState {
 	page: ManagerPage;
@@ -83,9 +87,10 @@ interface ManagerState {
 	budgetIndex: number;
 	historyIndex: number;
 	historyResultIndex: number;
+	historyResultActionIndex: number;
 	selectedHistoryJobId?: string;
 	expandedHistoryResultIndex?: number;
-	detailReturnPage?: "list" | "history-detail";
+	detailReturnPage?: "list" | "history-detail" | "history-result";
 }
 
 type ManagerAction =
@@ -101,6 +106,8 @@ type ManagerAction =
 	| { type: "changeCandidateType"; candidate: MemoryCandidate }
 	| { type: "ignoreCandidate"; candidate: MemoryCandidate; fromQueue: boolean }
 	| { type: "retryRecovery"; recovery: MemoryRecoveryOperation }
+	| { type: "copyHistoryResult"; result: ExtractionHistoryResult }
+	| { type: "recoverHistoryResult"; result: ExtractionHistoryResult }
 	| { type: "edit"; memory: MemoryRecord }
 	| { type: "pin"; memory: MemoryRecord }
 	| { type: "status"; memory: MemoryRecord }
@@ -108,7 +115,7 @@ type ManagerAction =
 	| { type: "move"; memory: MemoryRecord }
 	| { type: "delete"; memory: MemoryRecord };
 
-interface MemoryManagerOptions {
+export interface MemoryManagerOptions {
 	store: ScopedMemoryStore;
 	coordinator: MemoryMutationCoordinator;
 	ctx: ExtensionCommandContext;
@@ -118,6 +125,7 @@ interface MemoryManagerOptions {
 	workflowScheduler?: () => SchedulerLifecycleSnapshot;
 	workflowFallback?: () => WorkflowFallbackDiagnostic | undefined;
 	createAssistant?: () => MemoryAssistant;
+	copyText?: (text: string) => Promise<void>;
 }
 
 export async function reviewAndCommitMemoryOperations(input: {
@@ -439,6 +447,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 		budgetIndex: 0,
 		historyIndex: 0,
 		historyResultIndex: 0,
+		historyResultActionIndex: 0,
 	};
 	const finishReviewQueue = () => {
 		ctx.ui.notify(
@@ -551,7 +560,11 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 						state.historyResultIndex,
 						state.expandedHistoryResultIndex,
 					);
-					footer = [selectedHistory?.results.length ? "↑↓ 选择 · Enter 打开/展开 · Esc 返回历史" : "Esc 返回历史"];
+					footer = [selectedHistory?.results.length ? "↑↓ 选择 · Enter 打开 · Esc 返回历史" : "Esc 返回历史"];
+				} else if (state.page === "history-result") {
+					const result = selectedHistory?.results[state.historyResultIndex];
+					source = extractionHistoryResultMarkdown(result, state.historyResultActionIndex);
+					footer = ["↑↓ 选择 · Enter 确认 · Esc 返回整理详情"];
 				} else if (state.page === "chat") {
 					source = memoryAssistantMarkdown({
 						transcript: assistant?.getTranscript() ?? [],
@@ -654,9 +667,8 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 					else if (count > 0 && enter) {
 						const result = item.results[state.historyResultIndex];
 						if (result?.resultKind === "ignored" || result?.resultKind === "rejected") {
-							state.expandedHistoryResultIndex = state.expandedHistoryResultIndex === state.historyResultIndex
-								? undefined
-								: state.historyResultIndex;
+							state.page = "history-result";
+							state.historyResultActionIndex = 0;
 						} else if (!result?.artifactId || !result.artifactAvailable) {
 							ctx.ui.notify("Artifact 已不存在", "info");
 						} else {
@@ -671,6 +683,24 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 								state.detailReturnPage = "history-detail";
 								state.page = result.artifactKind === "candidate" ? "candidate" : "detail";
 							}
+						}
+					}
+					tui.requestRender();
+					return;
+				}
+				if (state.page === "history-result") {
+					const result = history[state.historyIndex]?.results[state.historyResultIndex];
+					if (escapePressed || !result || (result.resultKind !== "ignored" && result.resultKind !== "rejected")) {
+						state.page = "history-detail";
+					} else {
+						const actions = extractionHistoryResultActions(result);
+						if (down) state.historyResultActionIndex = (state.historyResultActionIndex + 1) % actions.length;
+						else if (up) state.historyResultActionIndex = (state.historyResultActionIndex - 1 + actions.length) % actions.length;
+						else if (enter) {
+							const selectedAction = actions[state.historyResultActionIndex];
+							if (selectedAction === "复制内容") done({ type: "copyHistoryResult", result });
+							else if (selectedAction === "返回") state.page = "history-detail";
+							else done({ type: "recoverHistoryResult", result });
 						}
 					}
 					tui.requestRender();
@@ -923,6 +953,79 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 
 		if (action.type === "close") return;
 		try {
+			if (action.type === "copyHistoryResult") {
+				if (!action.result.copyable || action.result.recoverability === "none" || action.result.recoverability === "blank-candidate") {
+					ctx.ui.notify("该整理结果不可复制", "warning");
+					state.page = "history-result";
+					continue;
+				}
+				try {
+					await (options.copyText ?? copyToClipboard)(action.result.preview);
+					ctx.ui.notify("已复制整理结果内容", "info");
+				} catch {
+					ctx.ui.notify("复制失败", "warning");
+				}
+				state.page = "history-result";
+				continue;
+			}
+			if (action.type === "recoverHistoryResult") {
+				const result = action.result;
+				if (result.recoverability === "none") {
+					ctx.ui.notify("该整理结果不可恢复", "warning");
+					state.page = "history-result";
+					continue;
+				}
+				let content: string | undefined;
+				let type = result.proposal?.type;
+				let scope = result.proposal?.scope;
+				if (result.recoverability === "direct-candidate") {
+					content = result.proposal?.content;
+				} else {
+					const placeholder = result.recoverability === "blank-candidate" ? "" : result.preview;
+					content = await ctx.ui.input("Candidate 内容", placeholder);
+					if (!content?.trim()) {
+						state.page = "history-result";
+						continue;
+					}
+					const selectedType = await ctx.ui.select("选择 Candidate 类型", [...MEMORY_TYPES]);
+					type = MEMORY_TYPES.find((candidateType) => candidateType === selectedType);
+					if (!type) {
+						state.page = "history-result";
+						continue;
+					}
+					const selectedScope = await ctx.ui.select("选择 Candidate 范围", ["project", "global"]);
+					scope = selectedScope === "project" || selectedScope === "global" ? selectedScope : undefined;
+					if (!scope) {
+						state.page = "history-result";
+						continue;
+					}
+				}
+				if (!content?.trim() || !type || !scope) {
+					ctx.ui.notify("整理结果缺少可恢复的 Candidate 字段", "warning");
+					state.page = "history-result";
+					continue;
+				}
+				const committed = await reviewAndCommitMemoryOperations({
+					coordinator: options.coordinator,
+					ctx,
+					operations: [{
+						kind: "recover-history-result",
+						jobId: state.selectedHistoryJobId ?? "",
+						operationId: result.operationId,
+						proposalFingerprint: result.proposalFingerprint,
+						content,
+						type,
+						scope,
+					}],
+				});
+				const candidate = committed?.status === "committed" ? committed.results?.[0] as MemoryCandidate | undefined : undefined;
+				if (candidate?.id) {
+					state.selectedKey = candidateRowKey(candidate);
+					state.detailReturnPage = "history-result";
+					state.page = "candidate";
+				} else state.page = "history-result";
+				continue;
+			}
 			if (action.type === "chatPrompt") {
 				if (!assistant) {
 					ctx.ui.notify("当前没有可用的 Memory Assistant 模型", "warning");
