@@ -122,6 +122,29 @@ test("first run commits Active Memory and progress; identical replay skips LLM a
 	assert.equal(project.listMemories().length, 1);
 });
 
+test("Extraction persists exact Policy decision codes for ignored and rejected results", async (t) => {
+	const { project, runner } = fixture(async () => ({ proposals: [
+		{
+			action: "create", type: "project_state", scope: "project", content: "Nebula uses FastAPI",
+			evidenceEntryIds: ["e1"], confidence: 0.9, rationale: "current project state",
+		},
+		{
+			action: "create", type: "workflow", scope: "project", content: "Run missing verification",
+			evidenceEntryIds: ["missing"], confidence: 0.9, rationale: "invalid source",
+		},
+	], rejects: [] }));
+	t.after(() => project.close());
+	const result = await runner.run(task(), new AbortController().signal);
+	assert.equal(result.status, "committed");
+	assert.deepEqual(project.listExtractionOperations(result.jobId).map((operation) => ({
+		resultKind: operation.resultKind,
+		decisionCode: operation.decisionCode,
+	})), [
+		{ resultKind: "ignored", decisionCode: "project-state" },
+		{ resultKind: "rejected", decisionCode: "invalid-source" },
+	]);
+});
+
 test("manual review and candidate-only overlap create Candidates instead of Active Memory", async (t) => {
 	for (const [mode, selected] of [["manual-review", undefined], ["automatic", new Set(["e1"])] ] as const) {
 		const { project, runner } = fixture(async () => ({ proposals: [{ action: "create", type: "technical_constraint", scope: "project", content: "Use npm", evidenceEntryIds: ["e1"], confidence: 0.99, rationale: "explicit" }], rejects: [] }));

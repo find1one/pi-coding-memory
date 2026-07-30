@@ -30,6 +30,7 @@ test("confirmed Skip commits a content-free idempotent Job and Operation without
 	assert.equal(first.pipelineVersion, "memory-skip-v1");
 	assert.deepEqual(first.normalizedProposals, []);
 	assert.deepEqual(store.listExtractionAttempts(first.id), []);
+	assert.equal(store.listExtractionOperations(first.id)[0]?.decisionCode, "confirmed-skip");
 	assert.equal(store.getExtractionProgress("s1", "main")?.processedThroughEntryId, "e4");
 	const replay = store.commitConfirmedSkip({ identity, progress });
 	assert.equal(replay.id, first.id);

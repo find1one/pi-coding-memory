@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { ExtractionProgress } from "../domain/extraction-progress.ts";
+import {
+	type MemoryDecisionCode,
+	validateMemoryDecision,
+} from "../domain/memory-decision.ts";
 
 export type ExtractionMode = "automatic" | "manual-review";
 export type ExtractionJobStatus = "pending" | "running" | "generated" | "committed" | "failed";
@@ -51,6 +55,7 @@ export interface ExtractionOperationCommit {
 	readonly proposalFingerprint: string;
 	readonly operationType: "create" | "reinforce" | "supersede" | "ignore";
 	readonly resultKind: "active" | "candidate" | "evidence" | "ignored" | "rejected";
+	readonly decisionCode?: MemoryDecisionCode;
 	readonly artifactId?: string;
 	readonly evidenceEntryIds: readonly string[];
 }
@@ -106,6 +111,7 @@ interface OperationRow {
 	proposal_fingerprint: string;
 	operation_type: ExtractionOperationCommit["operationType"];
 	result_kind: ExtractionOperationCommit["resultKind"];
+	decision_code: string | null;
 	artifact_id: string | null;
 	evidence_entry_ids_json: string;
 }
@@ -288,6 +294,7 @@ export class ExtractionStore {
 			proposalFingerprint: row.proposal_fingerprint,
 			operationType: row.operation_type,
 			resultKind: row.result_kind,
+			decisionCode: row.decision_code ? row.decision_code as MemoryDecisionCode : undefined,
 			artifactId: row.artifact_id ?? undefined,
 			evidenceEntryIds: Object.freeze(JSON.parse(row.evidence_entry_ids_json) as string[]),
 		}));
@@ -483,6 +490,7 @@ export class ExtractionStore {
 			proposalFingerprint: operation.proposalFingerprint,
 			operationType: operation.operationType,
 			resultKind: operation.resultKind,
+			decisionCode: operation.decisionCode ?? null,
 			artifactId: operation.artifactId ?? null,
 			evidenceEntryIds: operation.evidenceEntryIds,
 		});
@@ -499,6 +507,7 @@ export class ExtractionStore {
 				proposalFingerprint: row.proposal_fingerprint,
 				operationType: row.operation_type,
 				resultKind: row.result_kind,
+				decisionCode: row.decision_code,
 				artifactId: row.artifact_id,
 				evidenceEntryIds: JSON.parse(row.evidence_entry_ids_json),
 			});
@@ -517,15 +526,16 @@ export class ExtractionStore {
 	}): ExtractionJob {
 		const timestamp = this.now().toISOString();
 		for (const operation of input.operations) {
+			validateMemoryDecision(operation.resultKind, operation.decisionCode);
 			this.db.prepare(`
 				INSERT INTO memory_operations (
 					operation_id, job_id, proposal_index, proposal_fingerprint, operation_type,
-					result_kind, artifact_id, evidence_entry_ids_json, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+					result_kind, decision_code, artifact_id, evidence_entry_ids_json, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`).run(
 				required(operation.operationId, "Operation ID"), input.jobId, operation.proposalIndex,
 				required(operation.proposalFingerprint, "Proposal fingerprint"), operation.operationType,
-				operation.resultKind, operation.artifactId ?? null,
+				operation.resultKind, operation.decisionCode ?? null, operation.artifactId ?? null,
 				JSON.stringify(operation.evidenceEntryIds), timestamp,
 			);
 		}
@@ -624,6 +634,7 @@ export class ExtractionStore {
 				proposalFingerprint: contentFingerprint,
 				operationType: "ignore",
 				resultKind: "ignored",
+				decisionCode: "confirmed-skip",
 				evidenceEntryIds: Object.freeze([]),
 			};
 			if (claimed.status === "committed") {

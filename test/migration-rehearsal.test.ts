@@ -13,7 +13,7 @@ function count(db: DatabaseSync, table: string): number {
 	return (db.prepare(`SELECT count(*) AS count FROM ${table}`).get() as { count: number }).count;
 }
 
-test("the populated synthetic v6 fixture upgrades through v10 without loss or invented lineage", (t) => {
+test("the populated synthetic v6 fixture upgrades through v11 without loss or invented lineage", (t) => {
 	const directory = mkdtempSync(join(tmpdir(), "pi-memory-migration-rehearsal-"));
 	const databasePath = join(directory, "memory.sqlite3");
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -24,7 +24,7 @@ test("the populated synthetic v6 fixture upgrades through v10 without loss or in
 	legacy.close();
 
 	let store = new MemoryStore("/workspace/example", { databasePath });
-	assert.equal(store.getSchemaVersion(), 10);
+	assert.equal(store.getSchemaVersion(), 11);
 	assert.equal(store.getMemory("mem-active")?.content, "Run pnpm test before every release");
 	assert.equal(store.getMemory("mem-disabled")?.status, "disabled");
 	assert.deepEqual(store.getMemory("mem-active")?.keywords, ["pnpm", "release"]);
@@ -40,7 +40,7 @@ test("the populated synthetic v6 fixture upgrades through v10 without loss or in
 	store.close();
 
 	const audited = new DatabaseSync(databasePath, { readOnly: true });
-	assert.equal((audited.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 10);
+	assert.equal((audited.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 11);
 	assert.deepEqual(audited.prepare("PRAGMA foreign_key_check").all(), []);
 	assert.deepEqual([count(audited, "memories"), count(audited, "memory_candidates"), count(audited, "memory_candidate_occurrences"), count(audited, "memory_candidate_reviews")], [2, 2, 2, 1]);
 	for (const table of [
@@ -51,7 +51,7 @@ test("the populated synthetic v6 fixture upgrades through v10 without loss or in
 	audited.close();
 
 	store = new MemoryStore("/workspace/example", { databasePath });
-	assert.equal(store.getSchemaVersion(), 10);
+	assert.equal(store.getSchemaVersion(), 11);
 	assert.deepEqual(store.listMemories().map((memory) => memory.id), ["mem-active", "mem-disabled"]);
 	store.close();
 });

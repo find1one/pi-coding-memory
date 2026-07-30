@@ -15,6 +15,7 @@ import {
 	type SessionBranchIndex,
 } from "../domain/session-turns.ts";
 import type { ExtractionTask, TaskRangeRef } from "../domain/task-types.ts";
+import type { MemoryDecisionCode } from "../domain/memory-decision.ts";
 import type { MemoryRecord, ExtractionArtifactEffect, MemoryType, MemoryScope } from "../memory-store.ts";
 import type { MemoryMutationLock } from "../management/mutation-coordinator.ts";
 import type { ScopedMemoryStore } from "../scoped-memory-store.ts";
@@ -116,6 +117,7 @@ function declarations(input: {
 		let resultKind: ExtractionOperationCommit["resultKind"];
 		let operationType: ExtractionOperationCommit["operationType"];
 		let evidenceEntryIds: readonly string[];
+		let decisionCode: MemoryDecisionCode | undefined;
 		if (result.kind === "active") {
 			artifactId = deterministicId("mem", input.jobId, result.proposalIndex);
 			resultKind = "active";
@@ -150,10 +152,12 @@ function declarations(input: {
 			resultKind = "ignored";
 			operationType = "ignore";
 			evidenceEntryIds = [];
+			decisionCode = result.reason;
 		} else {
 			resultKind = "rejected";
 			operationType = "ignore";
 			evidenceEntryIds = result.evidenceEntryIds;
+			decisionCode = result.code;
 		}
 		operations.push({
 			operationId: deterministicId("op", input.jobId, result.proposalIndex),
@@ -163,6 +167,7 @@ function declarations(input: {
 			resultKind,
 			artifactId,
 			evidenceEntryIds,
+			...(decisionCode ? { decisionCode } : {}),
 		});
 	}
 	return Object.freeze({ operations: Object.freeze(operations), effects: Object.freeze(effects) });

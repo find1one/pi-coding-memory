@@ -14,6 +14,7 @@ function fixture() {
 	const db = new DatabaseSync(":memory:");
 	db.exec("PRAGMA foreign_keys = ON; PRAGMA user_version = 6");
 	migrateToVersionSeven(db);
+	db.exec("ALTER TABLE memory_operations ADD COLUMN decision_code TEXT; PRAGMA user_version = 11");
 	let sequence = 0;
 	const store = new ExtractionStore(db, {
 		now: () => new Date("2026-07-29T00:00:00.000Z"),
@@ -211,6 +212,65 @@ test("committed operations replay exactly once and conflicting replay fails", (t
 		progress: progress(5),
 		operations: [{ ...op, proposalFingerprint: "conflict" }],
 	}), /Conflicting/u);
+});
+
+test("committed decision codes round-trip and participate in replay equality", (t) => {
+	const { db, store } = fixture();
+	t.after(() => db.close());
+	const job = generatedJob(store, "decision");
+	const ignored = {
+		...operation("decision"),
+		operationType: "ignore" as const,
+		resultKind: "ignored" as const,
+		artifactId: undefined,
+		decisionCode: "project-state" as const,
+	};
+	store.commitJob({ jobId: job.id, progress: progress(5), operations: [ignored] });
+	assert.equal(store.listOperations(job.id)[0]?.decisionCode, "project-state");
+	assert.throws(
+		() => store.commitJob({
+			jobId: job.id,
+			progress: progress(5),
+			operations: [{ ...ignored, decisionCode: "llm-ignore" }],
+		}),
+		/Conflicting/u,
+	);
+});
+
+test("new commits enforce decision-code result compatibility", (t) => {
+	for (const [suffix, operationOverride, message] of [
+		["active-code", { decisionCode: "llm-ignore" as const }, /cannot carry/u],
+		["candidate-code", { resultKind: "candidate" as const, decisionCode: "llm-ignore" as const }, /cannot carry/u],
+		["evidence-code", {
+			operationType: "reinforce" as const, resultKind: "evidence" as const,
+			decisionCode: "invalid-source" as const,
+		}, /cannot carry/u],
+		["ignored-missing", { operationType: "ignore" as const, resultKind: "ignored" as const, artifactId: undefined }, /Ignored operation requires/u],
+		["ignored-rejected-code", {
+			operationType: "ignore" as const, resultKind: "ignored" as const, artifactId: undefined,
+			decisionCode: "invalid-operation" as const,
+		}, /Ignored operation requires/u],
+		["rejected-missing", { operationType: "ignore" as const, resultKind: "rejected" as const, artifactId: undefined }, /Rejected operation requires/u],
+		["rejected-ignored-code", {
+			operationType: "ignore" as const, resultKind: "rejected" as const, artifactId: undefined,
+			decisionCode: "project-state" as const,
+		}, /Rejected operation requires/u],
+	] as const) {
+		const { db, store } = fixture();
+		const job = generatedJob(store, suffix);
+		assert.throws(
+			() => store.commitJob({
+				jobId: job.id,
+				progress: progress(5),
+				operations: [{ ...operation(suffix), ...operationOverride }],
+			}),
+			message,
+		);
+		assert.equal(store.getJob(job.id)?.status, "generated");
+		assert.equal((db.prepare("SELECT COUNT(*) AS count FROM memory_operations").get() as { count: number }).count, 0);
+		db.close();
+	}
+	t.assert.ok(true);
 });
 
 test("prepared typed operations commit atomically without an LLM Attempt or cursor progress", (t) => {

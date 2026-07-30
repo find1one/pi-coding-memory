@@ -24,6 +24,7 @@ import {
 } from "./storage/capsule-store.ts";
 import {
 	LATEST_MEMORY_SCHEMA_VERSION,
+	migrateToVersionEleven,
 	migrateToVersionEight,
 	migrateToVersionNine,
 	migrateToVersionTen,
@@ -485,6 +486,7 @@ export class MemoryStore {
 		if (versionRow.user_version < 8) migrateToVersionEight(this.db);
 		if (versionRow.user_version < 9) migrateToVersionNine(this.db);
 		if (versionRow.user_version < 10) migrateToVersionTen(this.db);
+		if (versionRow.user_version < 11) migrateToVersionEleven(this.db);
 	}
 
 	private migrateToVersionOne(): void {

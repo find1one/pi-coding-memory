@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export const LATEST_MEMORY_SCHEMA_VERSION = 10;
+export const LATEST_MEMORY_SCHEMA_VERSION = 11;
 
 function withImmediateTransaction(db: DatabaseSync, operation: () => void): void {
 	db.exec("BEGIN IMMEDIATE");
@@ -414,5 +414,19 @@ export function migrateToVersionTen(db: DatabaseSync, beforeVersionCommit?: () =
 		if (violations.length > 0) throw new Error("Schema v10 migration failed foreign-key validation");
 		beforeVersionCommit?.();
 		db.exec("PRAGMA user_version = 10");
+	});
+}
+
+export function migrateToVersionEleven(db: DatabaseSync, beforeVersionCommit?: () => void): void {
+	const version = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+	if (version >= 11) return;
+	if (version !== 10) throw new Error(`Schema v11 migration requires schema v10, received v${version}`);
+
+	withImmediateTransaction(db, () => {
+		db.exec("ALTER TABLE memory_operations ADD COLUMN decision_code TEXT");
+		const violations = db.prepare("PRAGMA foreign_key_check").all();
+		if (violations.length > 0) throw new Error("Schema v11 migration failed foreign-key validation");
+		beforeVersionCommit?.();
+		db.exec("PRAGMA user_version = 11");
 	});
 }
