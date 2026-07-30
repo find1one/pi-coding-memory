@@ -15,6 +15,9 @@ This release replaces per-answer suggestion capture with an evidence-backed, rec
 - Normal Capsules reversibly replace only a safe consecutive raw range in transient model context. Deactivating a Capsule restores the original Entries on the next request.
 - Emergency Capsules require one-time interactive authorization, remain visibly `memory-pending`, and never advance the Extraction Cursor.
 - Retry, whole-turn split, process-interruption recovery, bounded shutdown, unified diagnostics, and SQLite fault rollback are now part of the supported workflow.
+- `/memory` now has a selectable recent-Extraction entry, a bounded history of the latest 20 Session Extraction Jobs, and per-Job Attempt/result details. Successful empty Jobs explicitly explain that the Memory LLM proposed nothing suitable for long-term storage.
+- Extraction result previews are secret-redacted and limited to 120 Unicode code points. Enter opens an available Memory or pending Candidate Artifact; ignored/rejected results expand typed metadata without exposing raw Session or Evidence bodies, and missing Artifacts degrade safely.
+- Manual Extraction completion notifications now report Active/Candidate/Evidence/Ignored/Rejected counts, or explicitly report an empty durable-memory result. Recovery splits are summarized from the exact committed child Job IDs rather than guessed from recent history.
 
 ### Removed behavior
 
@@ -42,4 +45,4 @@ The old `startExtractionRun`, `restartExtractionRun`, `finishExtractionRun`, leg
 
 ### Verification
 
-The reproducible final acceptance record is [`docs/releases/2026-07-30-memory-management-system-acceptance.md`](docs/releases/2026-07-30-memory-management-system-acceptance.md).
+The reproducible final acceptance record is [`docs/releases/2026-07-30-memory-management-system-acceptance.md`](docs/releases/2026-07-30-memory-management-system-acceptance.md). The post-acceptance Extraction History verification is recorded in [`docs/releases/2026-07-30-extraction-history-visualization.md`](docs/releases/2026-07-30-extraction-history-visualization.md).
