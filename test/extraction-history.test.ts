@@ -11,6 +11,8 @@ import type {
 	ExtractionJob,
 	ExtractionOperationCommit,
 } from "../extensions/coding-memory/storage/extraction-store.ts";
+import { ScopedMemoryStore } from "../extensions/coding-memory/scoped-memory-store.ts";
+import { createTestMemoryStore } from "./helpers.ts";
 
 const timestamp = "2026-07-30T02:26:22.610Z";
 
@@ -159,4 +161,52 @@ test("summaries deduplicate operation IDs and completion messages distinguish em
 	assert.equal(extractionCompletionMessage(counts, 3), "整理完成：Active 1 · Ignored 1 · Rejected 1");
 	assert.equal(extractionCompletionMessage({ active: 0, candidate: 0, evidence: 0, ignored: 0, rejected: 0 }, 0), "整理完成：未发现适合长期保存的信息");
 	assert.equal(Object.isFrozen(counts), true);
+});
+
+test("Scoped Store builds history and resolves project, global, and missing artifacts without mutation", (t) => {
+	const project = createTestMemoryStore("project");
+	const global = createTestMemoryStore("global");
+	t.after(() => { project.close(); global.close(); });
+	const projectMemory = project.addMemory({ type: "workflow", content: "Project artifact", source: {} });
+	const globalMemory = global.addMemory({ type: "general", content: "Global artifact", source: {} });
+	const claimed = project.claimExtractionJob({
+		sessionId: "session-history", branchId: "main", startEntryId: "entry-1", endEntryId: "entry-3",
+		startSequence: 1, endSequence: 3, mode: "manual-review", contentFingerprint: "history", pipelineVersion: "memory-v2",
+	}).job;
+	const running = project.startExtractionAttempt(claimed.id);
+	project.finishExtractionAttempt(running.id, { status: "llm-succeeded" });
+	project.saveGeneratedExtractionProposals(claimed.id, [
+		{ action: "create", type: "workflow", scope: "project", content: "Project artifact", evidenceEntryIds: ["entry-1"], confidence: 1, rationale: "durable" },
+		{ action: "reinforce", targetMemoryId: globalMemory.id, evidenceEntryIds: ["entry-2"], rationale: "global evidence" },
+		{ action: "create", type: "general", scope: "global", content: "Missing candidate", evidenceEntryIds: ["entry-3"], confidence: 0.8, rationale: "review" },
+	]);
+	project.commitExtractionJob({
+		jobId: claimed.id,
+		progress: {
+			sessionId: "session-history", branchId: "main", processedThroughEntryId: "entry-3",
+			processedThroughSequence: 3, unprocessedTurnCount: 0, updatedAt: timestamp,
+		},
+		operations: [
+			operation(0, "active", { operationId: "scoped-project", artifactId: projectMemory.id }),
+			operation(1, "evidence", { operationId: "scoped-global", artifactId: globalMemory.id, operationType: "reinforce" }),
+			operation(2, "candidate", { operationId: "scoped-missing", artifactId: "candidate-missing" }),
+		],
+	});
+	const scoped = new ScopedMemoryStore({ project, global });
+	const before = {
+		project: project.listMemories().length,
+		global: global.listMemories().length,
+		candidates: project.listPendingCandidates().length,
+	};
+	const items = scoped.listExtractionHistory();
+	assert.equal(items.length, 1);
+	assert.deepEqual(items[0]!.results.map((result) => [result.artifactScope, result.artifactAvailable]), [
+		["project", true], ["global", true], ["global", false],
+	]);
+	assert.equal(scoped.getExtractionHistoryItem(claimed.id)?.job.id, claimed.id);
+	assert.deepEqual({
+		project: project.listMemories().length,
+		global: global.listMemories().length,
+		candidates: project.listPendingCandidates().length,
+	}, before);
 });

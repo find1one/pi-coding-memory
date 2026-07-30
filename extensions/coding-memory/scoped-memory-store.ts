@@ -12,6 +12,11 @@ import type {
 	MemoryStore,
 } from "./memory-store.ts";
 import type { ExtractionProgress } from "./domain/extraction-progress.ts";
+import {
+	buildExtractionHistoryItem,
+	type ExtractionHistoryItem,
+	type ResolvedExtractionArtifact,
+} from "./extraction/extraction-history.ts";
 import type { ExtractionJobIdentity, ExtractionOperationCommit } from "./storage/extraction-store.ts";
 
 export interface MemoryListItem {
@@ -389,6 +394,60 @@ export class ScopedMemoryStore {
 
 	listRecentExtractionJobs(limit = 20) {
 		return this.project.listRecentExtractionJobs(limit);
+	}
+
+	private extractionArtifact(
+		operation: ExtractionOperationCommit,
+		proposal: unknown,
+	): ResolvedExtractionArtifact | undefined {
+		if (!operation.artifactId || operation.resultKind === "ignored" || operation.resultKind === "rejected") {
+			return undefined;
+		}
+		const typed = proposal && typeof proposal === "object" && !Array.isArray(proposal)
+			? proposal as Record<string, unknown>
+			: undefined;
+		const proposalScope = typed?.scope === "project" || typed?.scope === "global" ? typed.scope : undefined;
+		if (operation.resultKind === "candidate") {
+			const candidate = this.project.getMemoryCandidate(operation.artifactId);
+			return Object.freeze({
+				kind: "candidate",
+				scope: candidate?.proposedScope ?? proposalScope ?? "project",
+				available: Boolean(candidate),
+			});
+		}
+		const orderedScopes: readonly MemoryScope[] = proposalScope
+			? [proposalScope, proposalScope === "project" ? "global" : "project"]
+			: ["project", "global"];
+		for (const scope of orderedScopes) {
+			const store = scope === "project" ? this.project : this.global;
+			if (store?.getMemory(operation.artifactId)) {
+				return Object.freeze({ kind: "memory", scope, available: true });
+			}
+		}
+		return Object.freeze({ kind: "memory", scope: proposalScope ?? "project", available: false });
+	}
+
+	private buildExtractionHistory(jobId: string): ExtractionHistoryItem | undefined {
+		const job = this.project.getExtractionJob(jobId);
+		if (!job) return undefined;
+		return buildExtractionHistoryItem({
+			job,
+			attempts: this.project.listExtractionAttempts(job.id),
+			operations: this.project.listExtractionOperations(job.id),
+			resolveArtifact: (operation, proposal) => this.extractionArtifact(operation, proposal),
+		});
+	}
+
+	listExtractionHistory(limit = 20): readonly ExtractionHistoryItem[] {
+		const jobs = this.project.listRecentSessionExtractionJobs(limit);
+		return Object.freeze(jobs.flatMap((job) => {
+			const item = this.buildExtractionHistory(job.id);
+			return item ? [item] : [];
+		}));
+	}
+
+	getExtractionHistoryItem(jobId: string): ExtractionHistoryItem | undefined {
+		return this.buildExtractionHistory(jobId);
 	}
 
 	listExtractionOperations(jobId?: string) {

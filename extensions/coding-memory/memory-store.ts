@@ -1781,6 +1781,10 @@ export class MemoryStore {
 		return this.extractionStore.listRecentJobs(limit);
 	}
 
+	listRecentSessionExtractionJobs(limit = 20) {
+		return this.extractionStore.listRecentSessionJobs(limit);
+	}
+
 	listRecoverableExtractionJobs(sessionId: string, branchId: string, limit = 100) {
 		return this.extractionStore.listRecoverableJobs(sessionId, branchId, limit);
 	}

@@ -87,6 +87,39 @@ test("claiming the same logical job is idempotent", (t) => {
 	assert.notEqual(changed.job.id, first.job.id);
 });
 
+test("recent Session Jobs filter management work before applying the twenty row limit", (t) => {
+	const { db, store } = fixture();
+	t.after(() => db.close());
+	for (let index = 0; index < 20; index += 1) {
+		store.claimJob({
+			...identity,
+			startEntryId: `session-entry-${index}`,
+			endEntryId: `session-entry-${index}`,
+			startSequence: index,
+			endSequence: index,
+			contentFingerprint: `session-${index}`,
+		});
+	}
+	for (let index = 0; index < 20; index += 1) {
+		store.claimJob({
+			...identity,
+			branchId: "memory-management",
+			startEntryId: `management-entry-${index}`,
+			endEntryId: `management-entry-${index}`,
+			startSequence: index,
+			endSequence: index,
+			contentFingerprint: `management-${index}`,
+			pipelineVersion: "memory-management-v1",
+		});
+	}
+	const jobs = store.listRecentSessionJobs(20);
+	assert.equal(jobs.length, 20);
+	assert.equal(jobs.every((job) => job.pipelineVersion === "memory-v2" && job.branchId !== "memory-management"), true);
+	assert.equal(Object.isFrozen(jobs), true);
+	assert.throws(() => store.listRecentSessionJobs(0), /between 1 and 20/u);
+	assert.throws(() => store.listRecentSessionJobs(21), /between 1 and 20/u);
+});
+
 test("jobs store only JSON-safe normalized proposal arrays", (t) => {
 	const { db, store } = fixture();
 	t.after(() => db.close());

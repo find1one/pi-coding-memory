@@ -255,6 +255,19 @@ export class ExtractionStore {
 		return rows.map((row) => this.jobFromRow(row));
 	}
 
+	listRecentSessionJobs(limit = 20): readonly ExtractionJob[] {
+		if (!Number.isInteger(limit) || limit <= 0 || limit > 20) {
+			throw new TypeError("Session Job limit must be between 1 and 20");
+		}
+		const rows = this.db.prepare(`
+			SELECT * FROM extraction_jobs
+			WHERE branch_id <> 'memory-management'
+				AND pipeline_version NOT LIKE 'memory-management-%'
+			ORDER BY updated_at DESC, id DESC LIMIT ?
+		`).all(limit) as unknown as JobRow[];
+		return Object.freeze(rows.map((row) => Object.freeze(this.jobFromRow(row))));
+	}
+
 	listRecoverableJobs(sessionId: string, branchId: string, limit = 100): readonly ExtractionJob[] {
 		if (!Number.isInteger(limit) || limit <= 0 || limit > 500) throw new TypeError("Recoverable Job limit must be between 1 and 500");
 		const rows = this.db.prepare(`
