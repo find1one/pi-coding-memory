@@ -1,8 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { indexSessionBranch } from "../extensions/coding-memory/domain/session-turns.ts";
+import type { ExtractionTask } from "../extensions/coding-memory/domain/task-types.ts";
+import {
+	buildHistoryResultRecoveryDraft,
+	resolveHistoryResultRecovery,
+} from "../extensions/coding-memory/extraction/history-result-recovery.ts";
+import { ExtractionRunner } from "../extensions/coding-memory/extraction/extraction-runner.ts";
+import {
+	MemoryMutationCoordinator,
+	SerialMemoryMutationLock,
+} from "../extensions/coding-memory/management/mutation-coordinator.ts";
+import { ScopedMemoryStore } from "../extensions/coding-memory/scoped-memory-store.ts";
 import { buildWorkflowDiagnostics } from "../extensions/coding-memory/workflow/workflow-diagnostics.ts";
 import type { ExtractionAttempt, ExtractionJob } from "../extensions/coding-memory/storage/extraction-store.ts";
 import type { SessionCapsule } from "../extensions/coding-memory/storage/capsule-store.ts";
+import { createTestMemoryStore } from "./helpers.ts";
 
 const job: ExtractionJob = {
 	id: "job", extractionKey: "key", sessionId: "s1", branchId: "main",
@@ -55,4 +69,88 @@ test("workflow diagnostics unify bounded task, extraction, Capsule, and fallback
 	assert.doesNotMatch(JSON.stringify(diagnostics), /token=abcdefghijklmnopqrstuvwxyz|Bearer abcdefghijklmnopqrstuvwxyz|sk-abcdefghijklmnopqrstuvwxyz/u);
 	assert.equal(Object.isFrozen(diagnostics), true);
 	assert.equal(Object.isFrozen(diagnostics.scheduler.tasks), true);
+});
+
+function extractionBranch() {
+	const entries: SessionEntry[] = [
+		{ type: "message", id: "e1", parentId: null, timestamp: "2026-07-29T00:00:00.000Z", message: { role: "user", content: "Nebula uses FastAPI. Prefer concise answers.", timestamp: 1 } },
+		{ type: "message", id: "e2", parentId: "e1", timestamp: "2026-07-29T00:00:00.000Z", message: { role: "assistant", content: [{ type: "text", text: "Understood." }], api: "test", provider: "test", model: "test", stopReason: "stop", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, timestamp: 1 } as never },
+	];
+	return indexSessionBranch({ sessionId: "workflow-recovery", branchId: "root", entries });
+}
+
+test("automatic Ignore can be confirmed through Candidate acceptance without rewriting its source operation", async (t) => {
+	const project = createTestMemoryStore();
+	const global = createTestMemoryStore("global");
+	const store = new ScopedMemoryStore({ project, global });
+	const lock = new SerialMemoryMutationLock();
+	const branch = extractionBranch();
+	const runner = new ExtractionRunner({
+		store,
+		getBranch: () => branch,
+		selectActiveMemories: () => store.listMemories("active"),
+		extract: async () => ({ proposals: [
+			{
+				action: "create", type: "workflow", scope: "global", content: "Prefer concise answers",
+				evidenceEntryIds: ["e1"], confidence: 0.98, rationale: "explicit preference",
+			},
+			{
+				action: "create", type: "project_state", scope: "project", content: "Nebula uses FastAPI",
+				evidenceEntryIds: ["e1"], confidence: 0.95, rationale: "current project state",
+			},
+		], rejects: [] }),
+		now: () => new Date("2026-07-29T00:00:00.000Z"),
+		pipelineVersion: "memory-v2",
+		projectPath: "/workspace/example",
+		candidateTtlDays: 7,
+		mutationLock: lock,
+	});
+	t.after(() => { project.close(); global.close(); });
+	const task: ExtractionTask = {
+		id: "workflow-history-recovery", type: "extraction", status: "queued", mode: "automatic", trigger: "manual",
+		range: { sessionId: branch.sessionId, branchId: branch.branchId, startEntryId: "e1", endEntryId: "e2", startSequence: 0, endSequence: 1 },
+	};
+
+	const extracted = await runner.run(task, new AbortController().signal);
+	assert.equal(extracted.status, "committed");
+	const history = store.getExtractionHistoryItem(extracted.jobId)!;
+	assert.deepEqual(history.counts, { active: 0, candidate: 1, evidence: 0, ignored: 1, rejected: 0 });
+	const ignored = history.results.find((result) => result.resultKind === "ignored")!;
+	const sourceOperation = project.listExtractionOperations(history.job.id)
+		.find((operation) => operation.operationId === ignored.operationId)!;
+	assert.equal(sourceOperation.artifactId, undefined);
+	assert.equal(sourceOperation.decisionCode, "project-state");
+
+	let changeId = 0;
+	let operationId = 0;
+	const coordinator = new MemoryMutationCoordinator({
+		store, lock,
+		createChangeSetId: () => `workflow-change-${++changeId}`,
+		createOperationId: () => `workflow-managed-${++operationId}`,
+	});
+	const source = resolveHistoryResultRecovery(store, history.job.id, ignored.operationId);
+	const recovery = buildHistoryResultRecoveryDraft(source, {});
+	const recoveryChange = coordinator.createDraft([{
+		kind: "recover-history-result",
+		jobId: recovery.jobId,
+		operationId: recovery.operationId,
+		proposalFingerprint: recovery.proposalFingerprint,
+		content: recovery.content,
+		type: recovery.type,
+		scope: recovery.scope,
+	}], "manual-ui");
+	coordinator.requestConfirmation(recoveryChange.id, "manual-ui");
+	assert.equal((await coordinator.commit(recoveryChange.id, { level: "normal", actor: "user" })).status, "committed");
+
+	const recoveredCandidate = project.listPendingCandidates().find((candidate) => candidate.content === recovery.content)!;
+	assert.equal(recoveredCandidate.extractionJobId, history.job.id);
+	assert.equal(project.listMemories().some((memory) => memory.content === recoveredCandidate.content), false);
+	assert.deepEqual(project.listExtractionOperations(history.job.id).find((operation) => operation.operationId === ignored.operationId), sourceOperation);
+
+	const accept = coordinator.createDraft([{ kind: "accept-candidate", candidateId: recoveredCandidate.id }], "manual-ui");
+	coordinator.requestConfirmation(accept.id, "manual-ui");
+	assert.equal((await coordinator.commit(accept.id, { level: "normal", actor: "user" })).status, "committed");
+	assert.equal(project.getMemoryCandidate(recoveredCandidate.id)?.status, "accepted");
+	assert.equal(project.listActiveMemories().some((memory) => memory.content === recoveredCandidate.content), true);
+	assert.deepEqual(project.listExtractionOperations(history.job.id).find((operation) => operation.operationId === ignored.operationId), sourceOperation);
 });
