@@ -1,11 +1,11 @@
 {
   "name": "pi-coding-memory",
   "version": "0.1.0",
-  "description": "Review-first long-term memory extension for Pi",
+  "description": "Evidence-backed memory management and reversible context for Pi",
   "type": "module",
   "license": "MIT",
   "files": [
-    "extensions/coding-memory/*.ts"
+    "extensions/coding-memory/**/*.ts"
   ],
   "keywords": [
     "pi-package",
@@ -20,6 +20,10 @@
   },
   "engines": {
     "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "test:watch": "node --experimental-strip-types --test --watch test/*.test.ts"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.82.1",

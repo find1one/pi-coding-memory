@@ -2,17 +2,22 @@ import { redactLikelySecrets } from "./candidate-consolidator.ts";
 import type {
 	AddMemoryCandidateInput,
 	AddMemoryInput,
-	ExtractionRun,
-	FinishExtractionRunInput,
 	FtsMatch,
 	InjectionAuditInput,
 	MemoryCandidate,
+	ExtractionArtifactEffect,
 	MemoryRecord,
 	MemoryScope,
 	MemoryStatus,
 	MemoryStore,
-	StartExtractionRunInput,
 } from "./memory-store.ts";
+import type { ExtractionProgress } from "./domain/extraction-progress.ts";
+import {
+	buildExtractionHistoryItem,
+	type ExtractionHistoryItem,
+	type ResolvedExtractionArtifact,
+} from "./extraction/extraction-history.ts";
+import type { ExtractionJobIdentity, ExtractionOperationCommit } from "./storage/extraction-store.ts";
 
 export interface MemoryListItem {
 	memory: MemoryRecord;
@@ -134,40 +139,42 @@ export class ScopedMemoryStore {
 		return this.storeFor(scope).setKeywords(id, keywords);
 	}
 
-	startExtractionRun(input: StartExtractionRunInput): ExtractionRun | undefined {
-		return this.project.startExtractionRun(input);
-	}
-
-	finishExtractionRun(id: string, input: FinishExtractionRunInput): ExtractionRun {
-		return this.project.finishExtractionRun(id, input);
-	}
-
-	hasExtractionFingerprint(fingerprint: string): boolean {
-		return this.project.hasExtractionFingerprint(fingerprint);
-	}
-
-	getLatestExtractionRun(): ExtractionRun | undefined {
-		return this.project.getLatestExtractionRun();
-	}
-
-	getExtractionRunByFingerprint(fingerprint: string): ExtractionRun | undefined {
-		return this.project.getExtractionRunByFingerprint(fingerprint);
-	}
-
-	restartExtractionRun(id: string, input: StartExtractionRunInput): ExtractionRun {
-		return this.project.restartExtractionRun(id, input);
-	}
-
-	insertMemoryCandidates(extractionRunId: string, inputs: AddMemoryCandidateInput[]): MemoryCandidate[] {
-		return this.project.insertMemoryCandidates(extractionRunId, inputs);
+	insertJobMemoryCandidates(extractionJobId: string, inputs: AddMemoryCandidateInput[]): MemoryCandidate[] {
+		for (const input of inputs) {
+			if (input.proposedAction !== "reinforce") continue;
+			const target = input.targetMemoryId ? this.storeFor(input.proposedScope).getMemory(input.targetMemoryId) : undefined;
+			if (!target || target.status !== "active") {
+				throw new Error(`Reinforce Candidate requires an active target: ${input.targetMemoryId ?? "missing"}`);
+			}
+			if (target.scope !== input.proposedScope || target.type !== input.proposedType || target.content !== input.content.trim()) {
+				throw new Error("Reinforce Candidate preview must match its scoped target");
+			}
+		}
+		return this.project.insertJobMemoryCandidates(extractionJobId, inputs);
 	}
 
 	listPendingCandidates(): MemoryCandidate[] {
 		return this.project.listPendingCandidates();
 	}
 
+	createManagedMemoryCandidate(input: Parameters<MemoryStore["createManagedMemoryCandidate"]>[0]): MemoryCandidate {
+		return this.project.createManagedMemoryCandidate(input);
+	}
+
 	getMemoryCandidate(id: string): MemoryCandidate | undefined {
 		return this.project.getMemoryCandidate(id);
+	}
+
+	listAcceptedMemoryCandidates(memoryId: string, scope: MemoryScope): MemoryCandidate[] {
+		return this.project.listAcceptedMemoryCandidates(memoryId, scope);
+	}
+
+	listMemoryEvidenceOccurrences(scope: MemoryScope, memoryId: string) {
+		return this.storeFor(scope).listMemoryEvidenceOccurrences(memoryId);
+	}
+
+	listMemoryInjectionOccurrences(scope: MemoryScope, memoryId: string) {
+		return this.project.listMemoryInjectionOccurrences(memoryId, scope);
 	}
 
 	findPendingCandidateByFingerprint(fingerprint: string): MemoryCandidate | undefined {
@@ -196,6 +203,40 @@ export class ScopedMemoryStore {
 		if (candidate.proposedScope === "project") return this.project.acceptProjectMemoryCandidate(id);
 
 		const destination = this.storeFor("global");
+		if (candidate.proposedAction === "reinforce") {
+			const target = candidate.targetMemoryId ? destination.getMemory(candidate.targetMemoryId) : undefined;
+			if (!target || target.status !== "active") {
+				throw new Error(`Reinforce Candidate requires an active target: ${candidate.targetMemoryId ?? "missing"}`);
+			}
+			if (!candidate.extractionJobId) throw new Error("Reinforce Candidate must reference an Extraction Job");
+			for (const occurrence of candidate.occurrences) {
+				if (!occurrence.sourceEntryId || !occurrence.extractionJobId) {
+					throw new Error("Reinforce Candidate occurrence has invalid Job evidence lineage");
+				}
+				destination.addMemoryEvidenceOccurrence({
+					memoryId: target.id,
+					extractionJobId: occurrence.extractionJobId,
+					sourceSessionId: occurrence.sourceSessionId,
+					sourceEntryId: occurrence.sourceEntryId,
+				});
+			}
+			try {
+				this.project.markMemoryCandidateAccepted(id, target.id);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				this.project.recordRecoveryOperation({
+					operationType: "accept_global_candidate",
+					sourceScope: "project",
+					sourceId: id,
+					destinationScope: "global",
+					destinationId: target.id,
+					steps: ["evidence_added", "source_mark_failed"],
+					errorMessage: redactLikelySecrets(message),
+				});
+				throw new Error(`Global reinforce Candidate requires recovery: ${message}`);
+			}
+			return target;
+		}
 		const source = { sessionId: candidate.sourceSessionId, entryId: candidate.sourceEntryId };
 		const memory =
 			candidate.proposedAction === "supersede" && candidate.targetMemoryId
@@ -337,6 +378,147 @@ export class ScopedMemoryStore {
 
 	writeInjectionAudit(input: InjectionAuditInput): string {
 		return this.project.writeInjectionAudit(input);
+	}
+
+	claimExtractionJob(identity: ExtractionJobIdentity) {
+		return this.project.claimExtractionJob(identity);
+	}
+
+	getExtractionJob(id: string) {
+		return this.project.getExtractionJob(id);
+	}
+
+	getExtractionJobByKey(key: string) {
+		return this.project.getExtractionJobByKey(key);
+	}
+
+	listRecentExtractionJobs(limit = 20) {
+		return this.project.listRecentExtractionJobs(limit);
+	}
+
+	private extractionArtifact(
+		operation: ExtractionOperationCommit,
+		proposal: unknown,
+	): ResolvedExtractionArtifact | undefined {
+		if (!operation.artifactId || operation.resultKind === "ignored" || operation.resultKind === "rejected") {
+			return undefined;
+		}
+		const typed = proposal && typeof proposal === "object" && !Array.isArray(proposal)
+			? proposal as Record<string, unknown>
+			: undefined;
+		const proposalScope = typed?.scope === "project" || typed?.scope === "global" ? typed.scope : undefined;
+		if (operation.resultKind === "candidate") {
+			const candidate = this.project.getMemoryCandidate(operation.artifactId);
+			return Object.freeze({
+				kind: "candidate",
+				scope: candidate?.proposedScope ?? proposalScope ?? "project",
+				available: Boolean(candidate),
+			});
+		}
+		const orderedScopes: readonly MemoryScope[] = proposalScope
+			? [proposalScope, proposalScope === "project" ? "global" : "project"]
+			: ["project", "global"];
+		for (const scope of orderedScopes) {
+			const store = scope === "project" ? this.project : this.global;
+			if (store?.getMemory(operation.artifactId)) {
+				return Object.freeze({ kind: "memory", scope, available: true });
+			}
+		}
+		return Object.freeze({ kind: "memory", scope: proposalScope ?? "project", available: false });
+	}
+
+	private buildExtractionHistory(jobId: string): ExtractionHistoryItem | undefined {
+		const job = this.project.getExtractionJob(jobId);
+		if (!job) return undefined;
+		return buildExtractionHistoryItem({
+			job,
+			attempts: this.project.listExtractionAttempts(job.id),
+			operations: this.project.listExtractionOperations(job.id),
+			resolveArtifact: (operation, proposal) => this.extractionArtifact(operation, proposal),
+		});
+	}
+
+	listExtractionHistory(limit = 20): readonly ExtractionHistoryItem[] {
+		const jobs = this.project.listRecentSessionExtractionJobs(limit);
+		return Object.freeze(jobs.flatMap((job) => {
+			const item = this.buildExtractionHistory(job.id);
+			return item ? [item] : [];
+		}));
+	}
+
+	getExtractionHistoryItem(jobId: string): ExtractionHistoryItem | undefined {
+		return this.buildExtractionHistory(jobId);
+	}
+
+	listExtractionOperations(jobId?: string) {
+		return this.project.listExtractionOperations(jobId);
+	}
+
+	listArtifactExtractionOperations(artifactId: string) {
+		return this.project.listArtifactExtractionOperations(artifactId);
+	}
+
+	markExtractionJobRunning(id: string) {
+		return this.project.markExtractionJobRunning(id);
+	}
+
+	saveGeneratedExtractionProposals(id: string, proposals: readonly unknown[]) {
+		return this.project.saveGeneratedExtractionProposals(id, proposals);
+	}
+
+	markExtractionJobFailed(id: string, category: string, redactedMessage: string) {
+		return this.project.markExtractionJobFailed(id, category, redactedMessage);
+	}
+
+	startExtractionAttempt(jobId: string, metadata: { provider?: string; model?: string } = {}) {
+		return this.project.startExtractionAttempt(jobId, metadata);
+	}
+
+	finishExtractionAttempt(
+		id: string,
+		input:
+			| { status: "llm-succeeded" }
+			| { status: "failed" | "interrupted"; errorCategory: string; redactedError: string },
+	) {
+		return this.project.finishExtractionAttempt(id, input);
+	}
+
+	listExtractionAttempts(jobId: string) {
+		return this.project.listExtractionAttempts(jobId);
+	}
+
+	interruptIncompleteExtractionJob(id: string, redactedMessage: string) {
+		return this.project.interruptIncompleteExtractionJob(id, redactedMessage);
+	}
+
+	getExtractionProgress(sessionId: string, branchId: string) {
+		return this.project.getExtractionProgress(sessionId, branchId);
+	}
+
+	putExtractionProgress(progress: ExtractionProgress) {
+		return this.project.putExtractionProgress(progress);
+	}
+
+	commitConfirmedSkip(input: Parameters<MemoryStore["commitConfirmedSkip"]>[0]) {
+		return this.project.commitConfirmedSkip(input);
+	}
+
+	commitExtractionResult(input: {
+		jobId: string;
+		progress: ExtractionProgress;
+		operations: readonly ExtractionOperationCommit[];
+		effects: readonly ExtractionArtifactEffect[];
+		beforeCommitStep?: (step: "operations" | "effects" | "progress" | "job") => void;
+	}) {
+		return this.project.commitExtractionResult(input);
+	}
+
+	commitExtractionJob(input: {
+		jobId: string;
+		progress: ExtractionProgress;
+		operations: readonly ExtractionOperationCommit[];
+	}) {
+		return this.project.commitExtractionJob(input);
 	}
 
 	deleteInjectionAudit(id: string): void {

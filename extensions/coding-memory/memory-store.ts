@@ -1,8 +1,36 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_TOKEN_BUDGET, isMemoryTokenBudget, type MemoryTokenBudget } from "./retrieval.ts";
+import { candidateFingerprint, reinforceCandidateFingerprint } from "./candidate-consolidator.ts";
+import {
+	ExtractionStore,
+	type ExtractionJobIdentity,
+	type ExtractionOperationCommit,
+} from "./storage/extraction-store.ts";
+import {
+	ManagementStore,
+	type CreateMemoryChangeSetInput,
+	type MemoryChangeSetStatus,
+	type TransitionMemoryChangeSetInput,
+} from "./storage/management-store.ts";
+import {
+	CapsuleStore,
+	type CapsuleAuditActor,
+	type CreateCapsuleInput,
+	type CreateFailedCapsuleInput,
+	type SessionCapsule,
+} from "./storage/capsule-store.ts";
+import {
+	LATEST_MEMORY_SCHEMA_VERSION,
+	migrateToVersionEight,
+	migrateToVersionNine,
+	migrateToVersionTen,
+	migrateToVersionSeven,
+} from "./storage/migrations.ts";
+import type { ExtractionProgress } from "./domain/extraction-progress.ts";
+import type { ProposedMemoryOperation } from "./extraction/memory-extractor.ts";
 
 export const MEMORY_TYPES = [
 	"general",
@@ -18,10 +46,8 @@ export const MEMORY_STATUSES = ["active", "disabled", "superseded"] as const;
 export type MemoryType = (typeof MEMORY_TYPES)[number];
 export type MemoryStatus = (typeof MEMORY_STATUSES)[number];
 export type MemoryScope = "project" | "global";
-export type CandidateAction = "create" | "supersede";
+export type CandidateAction = "create" | "reinforce" | "supersede";
 export type ExtractionRunStatus = "gated" | "skipped" | "running" | "completed" | "failed" | "cancelled";
-export type MemoryGenerationMode = "manual" | "inline";
-export type CaptureRunStatus = "completed" | "missing" | "invalid" | "truncated";
 
 export interface MemoryRecord {
 	id: string;
@@ -85,9 +111,23 @@ export interface MemoryUsage {
 	usedInSession: boolean;
 }
 
+export interface MemoryInjectionOccurrence {
+	injectionId: string;
+	memoryId: string;
+	scope: MemoryScope;
+	sessionId: string;
+	sessionEntryId?: string;
+	createdAt: string;
+	position: number;
+	score: number;
+	reasons: readonly string[];
+	estimatedTokens: number;
+}
+
 export interface MemoryCandidate {
 	id: string;
-	extractionRunId: string;
+	extractionRunId?: string;
+	extractionJobId?: string;
 	proposedType: MemoryType;
 	proposedScope: MemoryScope;
 	proposedAction: CandidateAction;
@@ -106,24 +146,72 @@ export interface MemoryCandidate {
 	updatedAt: string;
 	expiresAt: string;
 	acceptedMemoryId?: string;
-	generationMode: MemoryGenerationMode;
-	sourceResponseTimestamp?: number;
-	sourceResponseFingerprint?: string;
 	occurrences: MemoryCandidateOccurrence[];
 }
 
 export interface MemoryCandidateOccurrence {
 	id: string;
 	candidateId: string;
-	extractionRunId: string;
+	extractionRunId?: string;
+	extractionJobId?: string;
 	sourceSessionId: string;
 	sourceEntryId?: string;
 	sourceExcerpt: string;
-	sourceResponseTimestamp?: number;
-	sourceResponseFingerprint?: string;
 	createdAt: string;
 	expiresAt: string;
 }
+
+export interface MemoryEvidenceOccurrence {
+	id: string;
+	memoryId: string;
+	extractionJobId: string;
+	sourceSessionId: string;
+	sourceEntryId: string;
+	createdAt: string;
+}
+
+export interface AddMemoryEvidenceOccurrenceInput {
+	memoryId: string;
+	extractionJobId: string;
+	sourceSessionId: string;
+	sourceEntryId: string;
+}
+
+export interface MemoryArtifactExtractionOperation {
+	readonly jobId: string;
+	readonly operationType: ExtractionOperationCommit["operationType"];
+	readonly resultKind: ExtractionOperationCommit["resultKind"];
+	readonly artifactId: string;
+	readonly evidenceEntryIds: readonly string[];
+}
+
+type CreateMemoryOperation = Extract<ProposedMemoryOperation, { action: "create" }>;
+type ReinforceMemoryOperation = Extract<ProposedMemoryOperation, { action: "reinforce" }>;
+type MutableMemoryOperation = Exclude<ProposedMemoryOperation, { action: "ignore" }>;
+
+export type ExtractionArtifactEffect =
+	| {
+		readonly kind: "active-create";
+		readonly artifactId: string;
+		readonly operation: CreateMemoryOperation;
+		readonly sourceSessionId: string;
+		readonly sourceEntryId: string;
+	}
+	| {
+		readonly kind: "evidence-add";
+		readonly artifactId: string;
+		readonly operation: ReinforceMemoryOperation;
+		readonly sourceSessionId: string;
+	}
+	| {
+		readonly kind: "candidate-add";
+		readonly artifactId: string;
+		readonly operation: MutableMemoryOperation;
+		readonly preview: { readonly type: MemoryType; readonly scope: MemoryScope; readonly content: string };
+		readonly sourceSessionId: string;
+		readonly expiresAt: string;
+		readonly evidence: readonly { readonly entryId: string; readonly excerpt: string }[];
+	};
 
 export interface MemoryRecoveryOperation {
 	id: string;
@@ -154,9 +242,15 @@ export interface AddMemoryCandidateInput {
 	relatedMemoryId?: string;
 	similarity?: number;
 	expiresAt: string;
-	generationMode?: MemoryGenerationMode;
-	sourceResponseTimestamp?: number;
-	sourceResponseFingerprint?: string;
+}
+
+export interface AddManagedMemoryCandidateInput {
+	operationId: string;
+	proposedType: MemoryType;
+	proposedScope: MemoryScope;
+	content: string;
+	rationale: string;
+	source: MemorySource;
 }
 
 export interface ExtractionRun {
@@ -175,34 +269,6 @@ export interface ExtractionRun {
 	errorMessage?: string;
 	createdAt: string;
 	completedAt?: string;
-	generationMode: MemoryGenerationMode;
-	captureStatus?: CaptureRunStatus;
-	sourceResponseTimestamp?: number;
-	sourceResponseFingerprint?: string;
-}
-
-export interface StartExtractionRunInput {
-	sessionId: string;
-	sourceEntryId?: string;
-	turnFingerprint: string;
-	gateScore: number;
-	gateReasons: string[];
-	status: Extract<ExtractionRunStatus, "gated" | "running" | "skipped">;
-	modelProvider?: string;
-	modelId?: string;
-	inputCharacters?: number;
-	errorMessage?: string;
-	generationMode?: MemoryGenerationMode;
-	captureStatus?: CaptureRunStatus;
-	sourceResponseTimestamp?: number;
-	sourceResponseFingerprint?: string;
-}
-
-export interface FinishExtractionRunInput {
-	status: Extract<ExtractionRunStatus, "completed" | "failed" | "cancelled" | "skipped">;
-	outputCharacters?: number;
-	candidateCount?: number;
-	errorMessage?: string;
 }
 
 interface MemoryRow {
@@ -232,7 +298,8 @@ interface FtsRow {
 
 interface MemoryCandidateRow {
 	id: string;
-	extraction_run_id: string;
+	extraction_run_id: string | null;
+	extraction_job_id: string | null;
 	proposed_type: MemoryType;
 	proposed_scope: MemoryScope;
 	proposed_action: CandidateAction;
@@ -251,7 +318,7 @@ interface MemoryCandidateRow {
 	updated_at: string;
 	expires_at: string;
 	accepted_memory_id: string | null;
-	generation_mode: MemoryGenerationMode;
+	generation_mode: "manual" | "inline";
 	source_response_timestamp: number | null;
 	source_response_fingerprint: string | null;
 }
@@ -272,8 +339,8 @@ interface ExtractionRunRow {
 	error_message: string | null;
 	created_at: string;
 	completed_at: string | null;
-	generation_mode: MemoryGenerationMode;
-	capture_status: CaptureRunStatus | null;
+	generation_mode: "manual" | "inline";
+	capture_status: "completed" | "missing" | "invalid" | "truncated" | null;
 	source_response_timestamp: number | null;
 	source_response_fingerprint: string | null;
 }
@@ -281,7 +348,8 @@ interface ExtractionRunRow {
 interface MemoryCandidateOccurrenceRow {
 	id: string;
 	candidate_id: string;
-	extraction_run_id: string;
+	extraction_run_id: string | null;
+	extraction_job_id: string | null;
 	source_session_id: string;
 	source_entry_id: string | null;
 	source_excerpt: string;
@@ -289,6 +357,36 @@ interface MemoryCandidateOccurrenceRow {
 	source_response_fingerprint: string | null;
 	created_at: string;
 	expires_at: string;
+}
+
+interface MemoryEvidenceOccurrenceRow {
+	id: string;
+	memory_id: string;
+	extraction_job_id: string;
+	source_session_id: string;
+	source_entry_id: string;
+	created_at: string;
+}
+
+interface MemoryInjectionOccurrenceRow {
+	injection_id: string;
+	memory_id_snapshot: string;
+	scope_snapshot: MemoryScope;
+	session_id: string;
+	session_entry_id: string | null;
+	created_at: string;
+	position: number;
+	score: number;
+	reasons_json: string;
+	estimated_tokens: number;
+}
+
+interface MemoryArtifactExtractionOperationRow {
+	job_id: string;
+	operation_type: ExtractionOperationCommit["operationType"];
+	result_kind: ExtractionOperationCommit["resultKind"];
+	artifact_id: string;
+	evidence_entry_ids_json: string;
 }
 
 interface MemoryRecoveryOperationRow {
@@ -308,11 +406,13 @@ interface MemoryRecoveryOperationRow {
 export interface MemoryStoreOptions {
 	databasePath?: string;
 	now?: () => Date;
-	createId?: (prefix: "mem" | "inj" | "ext" | "cand" | "occ" | "rec" | "rev") => string;
+	createId?: (prefix: MemoryStoreIdPrefix) => string;
 	scope?: MemoryScope;
 }
 
-const SCHEMA_VERSION = 6;
+export type MemoryStoreIdPrefix =
+	| "mem" | "inj" | "ext" | "cand" | "occ" | "evid" | "rec" | "rev"
+	| "job" | "att" | "mcs" | "maud" | "cap" | "caa";
 
 function normalizeContent(content: string): string {
 	const normalized = content.trim();
@@ -338,7 +438,10 @@ export class MemoryStore {
 	private readonly db: DatabaseSync;
 	private readonly repositoryPath: string;
 	private readonly now: () => Date;
-	private readonly createId: (prefix: "mem" | "inj" | "ext" | "cand" | "occ" | "rec" | "rev") => string;
+	private readonly createId: (prefix: MemoryStoreIdPrefix) => string;
+	private readonly extractionStore: ExtractionStore;
+	private readonly managementStore: ManagementStore;
+	private readonly capsuleStore: CapsuleStore;
 	readonly scope: MemoryScope;
 	private closed = false;
 
@@ -352,6 +455,9 @@ export class MemoryStore {
 		this.db = new DatabaseSync(databasePath);
 		try {
 			this.initialize();
+			this.extractionStore = new ExtractionStore(this.db, { now: this.now, createId: this.createId });
+			this.managementStore = new ManagementStore(this.db, { now: this.now, createId: this.createId });
+			this.capsuleStore = new CapsuleStore(this.db, { now: this.now, createId: this.createId });
 		} catch (error) {
 			this.db.close();
 			this.closed = true;
@@ -361,9 +467,9 @@ export class MemoryStore {
 
 	private initialize(): void {
 		const versionRow = this.db.prepare("PRAGMA user_version").get() as { user_version: number };
-		if (versionRow.user_version > SCHEMA_VERSION) {
+		if (versionRow.user_version > LATEST_MEMORY_SCHEMA_VERSION) {
 			throw new Error(
-				`Memory database schema ${versionRow.user_version} is newer than supported schema ${SCHEMA_VERSION}`,
+				`Memory database schema ${versionRow.user_version} is newer than supported schema ${LATEST_MEMORY_SCHEMA_VERSION}`,
 			);
 		}
 		this.db.exec("PRAGMA journal_mode = WAL");
@@ -375,6 +481,10 @@ export class MemoryStore {
 		if (versionRow.user_version < 4) this.migrateToVersionFour();
 		if (versionRow.user_version < 5) this.migrateToVersionFive();
 		if (versionRow.user_version < 6) this.migrateToVersionSix();
+		if (versionRow.user_version < 7) migrateToVersionSeven(this.db);
+		if (versionRow.user_version < 8) migrateToVersionEight(this.db);
+		if (versionRow.user_version < 9) migrateToVersionNine(this.db);
+		if (versionRow.user_version < 10) migrateToVersionTen(this.db);
 	}
 
 	private migrateToVersionOne(): void {
@@ -674,6 +784,7 @@ export class MemoryStore {
 	}
 
 	private withTransaction<T>(operation: () => T): T {
+		if (this.db.isTransaction) return operation();
 		this.db.exec("BEGIN IMMEDIATE");
 		try {
 			const result = operation();
@@ -689,10 +800,10 @@ export class MemoryStore {
 		}
 	}
 
-	private insertMemory(input: AddMemoryInput): MemoryRecord {
+	private insertMemory(input: AddMemoryInput, id = this.createId("mem")): MemoryRecord {
 		const timestamp = this.now().toISOString();
 		const record: MemoryRecord = {
-			id: this.createId("mem"),
+			id,
 			type: input.type,
 			content: normalizeContent(input.content),
 			status: "active",
@@ -776,7 +887,8 @@ export class MemoryStore {
 			.all(row.id) as unknown as MemoryCandidateOccurrenceRow[];
 		return {
 			id: row.id,
-			extractionRunId: row.extraction_run_id,
+			extractionRunId: row.extraction_run_id ?? undefined,
+			extractionJobId: row.extraction_job_id ?? undefined,
 			proposedType: row.proposed_type,
 			proposedScope: row.proposed_scope,
 			proposedAction: row.proposed_action,
@@ -795,18 +907,14 @@ export class MemoryStore {
 			updatedAt: row.updated_at,
 			expiresAt: row.expires_at,
 			acceptedMemoryId: row.accepted_memory_id ?? undefined,
-			generationMode: row.generation_mode,
-			sourceResponseTimestamp: row.source_response_timestamp ?? undefined,
-			sourceResponseFingerprint: row.source_response_fingerprint ?? undefined,
 			occurrences: occurrenceRows.map((occurrence) => ({
 				id: occurrence.id,
 				candidateId: occurrence.candidate_id,
-				extractionRunId: occurrence.extraction_run_id,
+				extractionRunId: occurrence.extraction_run_id ?? undefined,
+				extractionJobId: occurrence.extraction_job_id ?? undefined,
 				sourceSessionId: occurrence.source_session_id,
 				sourceEntryId: occurrence.source_entry_id ?? undefined,
 				sourceExcerpt: occurrence.source_excerpt,
-				sourceResponseTimestamp: occurrence.source_response_timestamp ?? undefined,
-				sourceResponseFingerprint: occurrence.source_response_fingerprint ?? undefined,
 				createdAt: occurrence.created_at,
 				expiresAt: occurrence.expires_at,
 			})),
@@ -837,10 +945,6 @@ export class MemoryStore {
 			errorMessage: row.error_message ?? undefined,
 			createdAt: row.created_at,
 			completedAt: row.completed_at ?? undefined,
-			generationMode: row.generation_mode,
-			captureStatus: row.capture_status ?? undefined,
-			sourceResponseTimestamp: row.source_response_timestamp ?? undefined,
-			sourceResponseFingerprint: row.source_response_fingerprint ?? undefined,
 		};
 	}
 
@@ -1062,41 +1166,30 @@ export class MemoryStore {
 		}));
 	}
 
-	startExtractionRun(input: StartExtractionRunInput): ExtractionRun | undefined {
-		const timestamp = this.now().toISOString();
-		const id = this.createId("ext");
-		const result = this.db
-			.prepare(`
-				INSERT OR IGNORE INTO memory_extraction_runs (
-					id, session_id, source_entry_id, turn_fingerprint, gate_score, gate_reasons_json,
-					status, model_provider, model_id, input_characters, error_message, created_at,
-					completed_at, generation_mode, capture_status, source_response_timestamp,
-					source_response_fingerprint
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`)
-			.run(
-				id,
-				input.sessionId,
-				input.sourceEntryId ?? null,
-				input.turnFingerprint,
-				input.gateScore,
-				JSON.stringify(input.gateReasons),
-				input.status,
-				input.modelProvider ?? null,
-				input.modelId ?? null,
-				input.inputCharacters ?? 0,
-				input.errorMessage ?? null,
-				timestamp,
-				input.status === "skipped" ? timestamp : null,
-				input.generationMode ?? "manual",
-				input.captureStatus ?? null,
-				input.sourceResponseTimestamp ?? null,
-				input.sourceResponseFingerprint ?? null,
-			);
-		if (result.changes === 0) return undefined;
-		return this.getExtractionRun(id);
+	listMemoryInjectionOccurrences(memoryId: string, scope: MemoryScope): MemoryInjectionOccurrence[] {
+		const rows = this.db.prepare(`
+			SELECT ii.injection_id, ii.memory_id_snapshot, ii.scope_snapshot, i.session_id,
+				i.session_entry_id, i.created_at, ii.position, ii.score, ii.reasons_json, ii.estimated_tokens
+			FROM injection_items ii
+			JOIN injections i ON i.id = ii.injection_id
+			WHERE ii.memory_id_snapshot = ? AND ii.scope_snapshot = ?
+			ORDER BY i.created_at, ii.injection_id, ii.position
+		`).all(memoryId, scope) as unknown as MemoryInjectionOccurrenceRow[];
+		return rows.map((row) => Object.freeze({
+			injectionId: row.injection_id,
+			memoryId: row.memory_id_snapshot,
+			scope: row.scope_snapshot,
+			sessionId: row.session_id,
+			sessionEntryId: row.session_entry_id ?? undefined,
+			createdAt: row.created_at,
+			position: row.position,
+			score: row.score,
+			reasons: Object.freeze(JSON.parse(row.reasons_json) as string[]),
+			estimatedTokens: row.estimated_tokens,
+		}));
 	}
 
+	/** @deprecated Read-only compatibility for migration and audit of schema v1-v6 data. */
 	getExtractionRun(id: string): ExtractionRun | undefined {
 		const row = this.db.prepare("SELECT * FROM memory_extraction_runs WHERE id = ?").get(id) as
 			| ExtractionRunRow
@@ -1104,6 +1197,7 @@ export class MemoryStore {
 		return row ? this.toExtractionRun(row) : undefined;
 	}
 
+	/** @deprecated Read-only compatibility for migration and audit of schema v1-v6 data. */
 	getLatestExtractionRun(): ExtractionRun | undefined {
 		const row = this.db
 			.prepare("SELECT * FROM memory_extraction_runs ORDER BY created_at DESC, id DESC LIMIT 1")
@@ -1111,95 +1205,60 @@ export class MemoryStore {
 		return row ? this.toExtractionRun(row) : undefined;
 	}
 
-	getExtractionRunByFingerprint(fingerprint: string): ExtractionRun | undefined {
-		const row = this.db.prepare("SELECT * FROM memory_extraction_runs WHERE turn_fingerprint = ?").get(fingerprint) as
-			| ExtractionRunRow
-			| undefined;
-		return row ? this.toExtractionRun(row) : undefined;
+	insertJobMemoryCandidates(extractionJobId: string, inputs: AddMemoryCandidateInput[]): MemoryCandidate[] {
+		return this.insertMemoryCandidatesForLineage({ extractionJobId }, inputs);
 	}
 
-	hasExtractionFingerprint(fingerprint: string): boolean {
-		return Boolean(this.getExtractionRunByFingerprint(fingerprint));
-	}
-
-	restartExtractionRun(id: string, input: StartExtractionRunInput): ExtractionRun {
-		const previous = this.getExtractionRun(id);
-		if (!previous || (previous.status !== "failed" && previous.status !== "cancelled")) {
-			throw new Error(`Failed or cancelled extraction run not found: ${id}`);
-		}
-		this.db
-			.prepare(`
-				UPDATE memory_extraction_runs SET gate_score = ?, gate_reasons_json = ?, status = 'running',
-					model_provider = ?, model_id = ?, input_characters = ?, output_characters = 0,
-					candidate_count = 0, error_message = NULL, completed_at = NULL
-				WHERE id = ?
-			`)
-			.run(
-				input.gateScore,
-				JSON.stringify(input.gateReasons),
-				input.modelProvider ?? null,
-				input.modelId ?? null,
-				input.inputCharacters ?? 0,
-				id,
-			);
-		return this.getExtractionRun(id)!;
-	}
-
-	finishExtractionRun(id: string, input: FinishExtractionRunInput): ExtractionRun {
-		const completedAt = this.now().toISOString();
-		const result = this.db
-			.prepare(`
-				UPDATE memory_extraction_runs SET
-					status = ?, output_characters = COALESCE(?, output_characters),
-					candidate_count = COALESCE(?, candidate_count), error_message = ?, completed_at = ?
-				WHERE id = ?
-			`)
-			.run(
-				input.status,
-				input.outputCharacters ?? null,
-				input.candidateCount ?? null,
-				input.errorMessage ?? null,
-				completedAt,
-				id,
-			);
-		if (result.changes === 0) throw new Error(`Extraction run not found: ${id}`);
-		return this.getExtractionRun(id)!;
-	}
-
-	insertMemoryCandidates(extractionRunId: string, inputs: AddMemoryCandidateInput[]): MemoryCandidate[] {
+	private insertMemoryCandidatesForLineage(
+		lineage: { extractionJobId: string },
+		inputs: AddMemoryCandidateInput[],
+		candidateIds?: readonly string[],
+	): MemoryCandidate[] {
 		const inserted = this.withTransaction(() => {
-			if (!this.getExtractionRun(extractionRunId)) throw new Error(`Extraction run not found: ${extractionRunId}`);
+			if (!this.getExtractionJob(lineage.extractionJobId)) {
+				throw new Error(`Extraction Job not found: ${lineage.extractionJobId}`);
+			}
 			const insert = this.db.prepare(`
 				INSERT INTO memory_candidates (
-					id, extraction_run_id, proposed_type, proposed_scope, proposed_action, target_memory_id,
+					id, extraction_run_id, extraction_job_id, proposed_type, proposed_scope, proposed_action, target_memory_id,
 					content, normalized_fingerprint, confidence, rationale, source_session_id, source_entry_id,
 					source_excerpt, related_memory_id, similarity, status, created_at, updated_at, expires_at,
 					generation_mode, source_response_timestamp, source_response_fingerprint
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
 			`);
 			const result: MemoryCandidate[] = [];
 			const insertOccurrence = this.db.prepare(`
 				INSERT INTO memory_candidate_occurrences (
-					id, candidate_id, extraction_run_id, source_session_id, source_entry_id, source_excerpt,
+					id, candidate_id, extraction_run_id, extraction_job_id, source_session_id, source_entry_id, source_excerpt,
 					source_response_timestamp, source_response_fingerprint, created_at, expires_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`);
-			for (const input of inputs) {
+			for (const [inputIndex, input] of inputs.entries()) {
+				if (input.proposedAction === "reinforce" && input.proposedScope === this.scope) {
+					const target = input.targetMemoryId ? this.getMemory(input.targetMemoryId) : undefined;
+					if (!target || target.status !== "active" || target.scope !== this.scope) {
+						throw new Error(`Reinforce Candidate requires an active target in the same store: ${input.targetMemoryId ?? "missing"}`);
+					}
+					if (input.proposedType !== target.type || input.proposedScope !== target.scope || input.content.trim() !== target.content) {
+						throw new Error("Reinforce Candidate preview must match its active target");
+					}
+				}
 				const timestamp = this.now().toISOString();
 				const existing = this.db
 					.prepare("SELECT * FROM memory_candidates WHERE normalized_fingerprint = ? AND status = 'pending'")
 					.get(input.normalizedFingerprint) as MemoryCandidateRow | undefined;
-				const id = existing?.id ?? this.createId("cand");
+				const id = existing?.id ?? candidateIds?.[inputIndex] ?? this.createId("cand");
 				if (existing) {
 					this.db
 						.prepare(`
-						UPDATE memory_candidates SET extraction_run_id = ?, confidence = ?, rationale = ?,
+						UPDATE memory_candidates SET extraction_run_id = ?, extraction_job_id = ?, confidence = ?, rationale = ?,
 							source_session_id = ?, source_entry_id = ?, source_excerpt = ?, related_memory_id = ?,
 							similarity = ?, updated_at = ?, expires_at = ?, generation_mode = ?,
 							source_response_timestamp = ?, source_response_fingerprint = ? WHERE id = ?
 					`)
 						.run(
-							extractionRunId,
+							null,
+							lineage.extractionJobId ?? null,
 							input.confidence,
 							input.rationale,
 							input.sourceSessionId,
@@ -1209,15 +1268,16 @@ export class MemoryStore {
 							input.similarity ?? null,
 							timestamp,
 							input.expiresAt,
-							input.generationMode ?? "manual",
-							input.sourceResponseTimestamp ?? null,
-							input.sourceResponseFingerprint ?? null,
+							"manual",
+							null,
+							null,
 							id,
 						);
 				} else {
 					insert.run(
 						id,
-						extractionRunId,
+						null,
+						lineage.extractionJobId ?? null,
 						input.proposedType,
 						input.proposedScope,
 						input.proposedAction,
@@ -1234,20 +1294,21 @@ export class MemoryStore {
 						timestamp,
 						timestamp,
 						input.expiresAt,
-						input.generationMode ?? "manual",
-						input.sourceResponseTimestamp ?? null,
-						input.sourceResponseFingerprint ?? null,
+						"manual",
+						null,
+						null,
 					);
 				}
 				insertOccurrence.run(
 					this.createId("occ"),
 					id,
-					extractionRunId,
+					null,
+					lineage.extractionJobId ?? null,
 					input.sourceSessionId,
 					input.sourceEntryId ?? null,
 					input.sourceExcerpt,
-					input.sourceResponseTimestamp ?? null,
-					input.sourceResponseFingerprint ?? null,
+					null,
+					null,
 					timestamp,
 					input.expiresAt,
 				);
@@ -1266,11 +1327,83 @@ export class MemoryStore {
 		return row ? this.toMemoryCandidate(row) : undefined;
 	}
 
+	listAcceptedMemoryCandidates(memoryId: string, scope: MemoryScope): MemoryCandidate[] {
+		const rows = this.db.prepare(`
+			SELECT * FROM memory_candidates
+			WHERE status = 'accepted' AND accepted_memory_id = ? AND proposed_scope = ?
+			ORDER BY created_at, id
+		`).all(memoryId, scope) as unknown as MemoryCandidateRow[];
+		return rows.map((row) => this.toMemoryCandidate(row));
+	}
+
 	listPendingCandidates(): MemoryCandidate[] {
 		const rows = this.db
 			.prepare("SELECT * FROM memory_candidates WHERE status = 'pending' ORDER BY created_at, id")
 			.all() as unknown as MemoryCandidateRow[];
 		return rows.map((row) => this.toMemoryCandidate(row));
+	}
+
+	createManagedMemoryCandidate(input: AddManagedMemoryCandidateInput): MemoryCandidate {
+		const operationId = input.operationId.trim();
+		if (!operationId) throw new TypeError("Managed Candidate operation ID must be non-empty");
+		const content = normalizeContent(input.content);
+		const rationale = input.rationale.trim();
+		if (!rationale) throw new TypeError("Managed Candidate rationale must be non-empty");
+		const fingerprint = candidateFingerprint(input.proposedScope, input.proposedType, content);
+		const existing = this.findPendingCandidateByFingerprint(fingerprint);
+		const sourceSessionId = input.source.sessionId?.trim() || "memory-management";
+		const sourceEntryId = input.source.entryId?.trim() || `management:${operationId}`;
+		const candidateId = existing?.id ?? `cand_managed_${createHash("sha256").update(operationId).digest("hex").slice(0, 32)}`;
+		const proposal = {
+			action: "create" as const,
+			type: input.proposedType,
+			scope: input.proposedScope,
+			content,
+			rationale,
+			source: { sessionId: sourceSessionId, entryId: sourceEntryId },
+		};
+		const contentFingerprint = createHash("sha256").update(JSON.stringify({ operationId, proposal })).digest("hex");
+		const identity: ExtractionJobIdentity = {
+			sessionId: sourceSessionId,
+			branchId: "memory-management",
+			startEntryId: sourceEntryId,
+			endEntryId: sourceEntryId,
+			startSequence: 0,
+			endSequence: 0,
+			mode: "manual-review",
+			contentFingerprint,
+			pipelineVersion: "memory-management-v1",
+		};
+		const expiresAt = new Date(this.now().getTime() + this.getCandidateTtlDays() * 86_400_000).toISOString();
+		this.extractionStore.commitPreparedJob({
+			identity,
+			normalizedProposals: [proposal],
+			operations: [{
+				operationId,
+				proposalIndex: 0,
+				proposalFingerprint: fingerprint,
+				operationType: "create",
+				resultKind: "candidate",
+				artifactId: candidateId,
+				evidenceEntryIds: input.source.entryId ? Object.freeze([sourceEntryId]) : Object.freeze([]),
+			}],
+			applyEffects: (jobId) => {
+				this.insertMemoryCandidatesForLineage({ extractionJobId: jobId }, [{
+					proposedType: input.proposedType,
+					proposedScope: input.proposedScope,
+					proposedAction: "create",
+					content,
+					normalizedFingerprint: fingerprint,
+					confidence: 1,
+					rationale,
+					sourceSessionId,
+					sourceEntryId: input.source.entryId,
+					sourceExcerpt: "Explicit management proposal",
+					expiresAt,
+				}], [candidateId]);
+			},
+		});
+		return this.getMemoryCandidate(candidateId)!;
 	}
 
 	findPendingCandidateByFingerprint(fingerprint: string): MemoryCandidate | undefined {
@@ -1333,18 +1466,64 @@ export class MemoryStore {
 		this.db
 			.prepare(`
 				INSERT INTO memory_candidate_reviews (
-					id, candidate_id, extraction_run_id, outcome, reason, accepted_memory_id, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?)
+					id, candidate_id, extraction_run_id, extraction_job_id, outcome, reason, accepted_memory_id, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			`)
 			.run(
 				this.createId("rev"),
 				candidate.id,
-				candidate.extractionRunId,
+				candidate.extractionRunId ?? null,
+				candidate.extractionJobId ?? null,
 				outcome,
 				reason ?? null,
 				acceptedMemoryId ?? null,
 				this.now().toISOString(),
 			);
+	}
+
+	private evidenceFromRow(row: MemoryEvidenceOccurrenceRow): MemoryEvidenceOccurrence {
+		return {
+			id: row.id,
+			memoryId: row.memory_id,
+			extractionJobId: row.extraction_job_id,
+			sourceSessionId: row.source_session_id,
+			sourceEntryId: row.source_entry_id,
+			createdAt: row.created_at,
+		};
+	}
+
+	private insertMemoryEvidenceOccurrence(input: AddMemoryEvidenceOccurrenceInput): MemoryEvidenceOccurrence {
+		const memory = this.getMemory(input.memoryId);
+		if (!memory || memory.status !== "active") throw new Error(`Active Memory not found: ${input.memoryId}`);
+		const id = this.createId("evid");
+		this.db.prepare(`
+			INSERT OR IGNORE INTO memory_evidence_occurrences (
+				id, memory_id, extraction_job_id, source_session_id, source_entry_id, created_at
+			) VALUES (?, ?, ?, ?, ?, ?)
+		`).run(
+			id,
+			input.memoryId,
+			input.extractionJobId,
+			input.sourceSessionId.trim(),
+			input.sourceEntryId.trim(),
+			this.now().toISOString(),
+		);
+		const row = this.db.prepare(`
+			SELECT * FROM memory_evidence_occurrences
+			WHERE memory_id = ? AND extraction_job_id = ? AND source_entry_id = ?
+		`).get(input.memoryId, input.extractionJobId, input.sourceEntryId.trim()) as MemoryEvidenceOccurrenceRow;
+		return this.evidenceFromRow(row);
+	}
+
+	addMemoryEvidenceOccurrence(input: AddMemoryEvidenceOccurrenceInput): MemoryEvidenceOccurrence {
+		return this.withTransaction(() => this.insertMemoryEvidenceOccurrence(input));
+	}
+
+	listMemoryEvidenceOccurrences(memoryId: string): MemoryEvidenceOccurrence[] {
+		const rows = this.db.prepare(`
+			SELECT * FROM memory_evidence_occurrences WHERE memory_id = ? ORDER BY created_at DESC, id DESC
+		`).all(memoryId) as unknown as MemoryEvidenceOccurrenceRow[];
+		return rows.map((row) => this.evidenceFromRow(row));
 	}
 
 	rejectMemoryCandidate(id: string, reason?: string, outcome: "rejected" | "expired" = "rejected"): void {
@@ -1414,6 +1593,30 @@ export class MemoryStore {
 			const candidate = this.getMemoryCandidate(id);
 			if (!candidate || candidate.status !== "pending") throw new Error(`Pending memory candidate not found: ${id}`);
 			if (candidate.proposedScope !== "project") throw new Error(`Candidate ${id} does not target project memory`);
+			if (candidate.proposedAction === "reinforce") {
+				const target = candidate.targetMemoryId ? this.getMemory(candidate.targetMemoryId) : undefined;
+				if (!target || target.status !== "active") {
+					throw new Error(`Reinforce Candidate requires an active target: ${candidate.targetMemoryId ?? "missing"}`);
+				}
+				if (!candidate.extractionJobId) throw new Error("Reinforce Candidate must reference an Extraction Job");
+				for (const occurrence of candidate.occurrences) {
+					if (!occurrence.sourceEntryId || !occurrence.extractionJobId) {
+						throw new Error("Reinforce Candidate occurrence has invalid Job evidence lineage");
+					}
+					this.insertMemoryEvidenceOccurrence({
+						memoryId: target.id,
+						extractionJobId: occurrence.extractionJobId,
+						sourceSessionId: occurrence.sourceSessionId,
+						sourceEntryId: occurrence.sourceEntryId,
+					});
+				}
+				const updatedAt = this.now().toISOString();
+				this.db.prepare(
+					"UPDATE memory_candidates SET status = 'accepted', accepted_memory_id = ?, updated_at = ? WHERE id = ?",
+				).run(target.id, updatedAt, candidate.id);
+				this.insertCandidateReview(candidate, "accepted", undefined, target.id);
+				return target;
+			}
 			const source = { sessionId: candidate.sourceSessionId, entryId: candidate.sourceEntryId };
 			const memory =
 				candidate.proposedAction === "supersede" && candidate.targetMemoryId
@@ -1562,10 +1765,328 @@ export class MemoryStore {
 		return this.getRecoveryOperation(id)!;
 	}
 
+	claimExtractionJob(identity: ExtractionJobIdentity) {
+		return this.extractionStore.claimJob(identity);
+	}
+
+	getExtractionJob(id: string) {
+		return this.extractionStore.getJob(id);
+	}
+
+	getExtractionJobByKey(key: string) {
+		return this.extractionStore.getJobByKey(key);
+	}
+
+	listRecentExtractionJobs(limit = 20) {
+		return this.extractionStore.listRecentJobs(limit);
+	}
+
+	listRecentSessionExtractionJobs(limit = 20) {
+		return this.extractionStore.listRecentSessionJobs(limit);
+	}
+
+	listRecoverableExtractionJobs(sessionId: string, branchId: string, limit = 100) {
+		return this.extractionStore.listRecoverableJobs(sessionId, branchId, limit);
+	}
+
+	listExtractionOperations(jobId?: string) {
+		return this.extractionStore.listOperations(jobId);
+	}
+
+	listArtifactExtractionOperations(artifactId: string): readonly MemoryArtifactExtractionOperation[] {
+		const rows = this.db.prepare(`
+			SELECT job_id, operation_type, result_kind, artifact_id, evidence_entry_ids_json
+			FROM memory_operations
+			WHERE artifact_id = ?
+			ORDER BY job_id, proposal_index, operation_id
+		`).all(artifactId) as unknown as MemoryArtifactExtractionOperationRow[];
+		return rows.map((row) => Object.freeze({
+			jobId: row.job_id,
+			operationType: row.operation_type,
+			resultKind: row.result_kind,
+			artifactId: row.artifact_id,
+			evidenceEntryIds: Object.freeze(JSON.parse(row.evidence_entry_ids_json) as string[]),
+		}));
+	}
+
+	markExtractionJobRunning(id: string) {
+		return this.extractionStore.markJobRunning(id);
+	}
+
+	saveGeneratedExtractionProposals(id: string, proposals: readonly unknown[]) {
+		return this.extractionStore.saveGeneratedProposals(id, proposals);
+	}
+
+	markExtractionJobFailed(id: string, category: string, redactedMessage: string) {
+		return this.extractionStore.markJobFailed(id, category, redactedMessage);
+	}
+
+	startExtractionAttempt(jobId: string, metadata: { provider?: string; model?: string } = {}) {
+		return this.extractionStore.startAttempt(jobId, metadata);
+	}
+
+	finishExtractionAttempt(
+		id: string,
+		input:
+			| { status: "llm-succeeded" }
+			| { status: "failed" | "interrupted"; errorCategory: string; redactedError: string },
+	) {
+		return this.extractionStore.finishAttempt(id, input);
+	}
+
+	listExtractionAttempts(jobId: string) {
+		return this.extractionStore.listAttempts(jobId);
+	}
+
+	interruptIncompleteExtractionJob(id: string, redactedMessage: string) {
+		return this.extractionStore.interruptIncompleteJob(id, redactedMessage);
+	}
+
+	getExtractionProgress(sessionId: string, branchId: string) {
+		return this.extractionStore.getProgress(sessionId, branchId);
+	}
+
+	putExtractionProgress(progress: ExtractionProgress) {
+		return this.extractionStore.putProgress(progress);
+	}
+
+	commitConfirmedSkip(input: Parameters<ExtractionStore["commitConfirmedSkip"]>[0]) {
+		return this.extractionStore.commitConfirmedSkip(input);
+	}
+
+	private candidateFingerprint(effect: Extract<ExtractionArtifactEffect, { kind: "candidate-add" }>): string {
+		return effect.operation.action === "reinforce"
+			? reinforceCandidateFingerprint(effect.preview.scope, effect.operation.targetMemoryId)
+			: candidateFingerprint(effect.preview.scope, effect.preview.type, effect.preview.content);
+	}
+
+	private insertExtractionCandidate(
+		jobId: string,
+		effect: Extract<ExtractionArtifactEffect, { kind: "candidate-add" }>,
+	): void {
+		if (effect.evidence.length === 0) throw new Error("Extraction Candidate requires evidence");
+		if (effect.operation.action === "reinforce" && effect.preview.scope === this.scope) {
+			const target = this.getMemory(effect.operation.targetMemoryId);
+			if (!target || target.status !== "active") {
+				throw new Error(`Reinforce Candidate requires an active target: ${effect.operation.targetMemoryId}`);
+			}
+			if (target.type !== effect.preview.type || target.content !== effect.preview.content.trim()) {
+				throw new Error("Reinforce Candidate preview must match its active target");
+			}
+		}
+		const timestamp = this.now().toISOString();
+		const firstEvidence = effect.evidence[0];
+		const confidence = effect.operation.action === "create" ? effect.operation.confidence : 1;
+		const rationale = effect.operation.rationale;
+		const targetMemoryId = "targetMemoryId" in effect.operation ? effect.operation.targetMemoryId : null;
+		const fingerprint = this.candidateFingerprint(effect);
+		const existing = this.findPendingCandidateByFingerprint(fingerprint);
+		const candidateId = existing?.id ?? effect.artifactId;
+		if (existing && candidateId !== effect.artifactId) {
+			throw new Error(`Candidate artifact does not match existing fingerprint: ${effect.artifactId}`);
+		}
+		if (existing) {
+			this.db.prepare(`
+				UPDATE memory_candidates SET extraction_run_id = NULL, extraction_job_id = ?, confidence = ?,
+					rationale = ?, source_session_id = ?, source_entry_id = ?, source_excerpt = ?,
+					updated_at = ?, expires_at = ?, generation_mode = 'manual' WHERE id = ?
+			`).run(
+				jobId, confidence, rationale, effect.sourceSessionId.trim(), firstEvidence.entryId.trim(),
+				firstEvidence.excerpt.trim(), timestamp, effect.expiresAt, candidateId,
+			);
+		} else this.db.prepare(`
+			INSERT INTO memory_candidates (
+				id, extraction_run_id, extraction_job_id, proposed_type, proposed_scope, proposed_action,
+				target_memory_id, content, normalized_fingerprint, confidence, rationale, source_session_id,
+				source_entry_id, source_excerpt, related_memory_id, similarity, status, created_at, updated_at,
+				expires_at, generation_mode, source_response_timestamp, source_response_fingerprint
+			) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'pending', ?, ?, ?, 'manual', NULL, NULL)
+		`).run(
+			candidateId,
+			jobId,
+			effect.preview.type,
+			effect.preview.scope,
+			effect.operation.action,
+			targetMemoryId,
+			normalizeContent(effect.preview.content),
+			fingerprint,
+			confidence,
+			rationale,
+			effect.sourceSessionId.trim(),
+			firstEvidence.entryId.trim(),
+			firstEvidence.excerpt.trim(),
+			timestamp,
+			timestamp,
+			effect.expiresAt,
+		);
+		const insertOccurrence = this.db.prepare(`
+			INSERT INTO memory_candidate_occurrences (
+				id, candidate_id, extraction_run_id, extraction_job_id, source_session_id, source_entry_id,
+				source_excerpt, source_response_timestamp, source_response_fingerprint, created_at, expires_at
+			) VALUES (?, ?, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?)
+		`);
+		for (const evidence of effect.evidence) {
+			insertOccurrence.run(
+				this.createId("occ"), candidateId, jobId, effect.sourceSessionId.trim(),
+				evidence.entryId.trim(), evidence.excerpt.trim(), timestamp, effect.expiresAt,
+			);
+		}
+	}
+
+	private applyExtractionEffects(jobId: string, effects: readonly ExtractionArtifactEffect[]): void {
+		for (const effect of effects) {
+			if (effect.kind === "active-create") {
+				if (effect.operation.scope !== "project" || this.scope !== "project") {
+					throw new Error("Automatic Active creation is restricted to project scope");
+				}
+				this.insertMemory({
+					type: effect.operation.type,
+					content: effect.operation.content,
+					source: { sessionId: effect.sourceSessionId, entryId: effect.sourceEntryId },
+				}, effect.artifactId);
+				continue;
+			}
+			if (effect.kind === "evidence-add") {
+				if (effect.operation.targetMemoryId !== effect.artifactId) {
+					throw new Error("Evidence artifact does not match the reinforce target");
+				}
+				for (const sourceEntryId of effect.operation.evidenceEntryIds) {
+					this.insertMemoryEvidenceOccurrence({
+						memoryId: effect.artifactId,
+						extractionJobId: jobId,
+						sourceSessionId: effect.sourceSessionId,
+						sourceEntryId,
+					});
+				}
+				continue;
+			}
+			this.insertExtractionCandidate(jobId, effect);
+		}
+	}
+
+	commitExtractionResult(input: {
+		jobId: string;
+		progress: ExtractionProgress;
+		operations: readonly ExtractionOperationCommit[];
+		effects: readonly ExtractionArtifactEffect[];
+		beforeCommitStep?: (step: "operations" | "effects" | "progress" | "job") => void;
+	}) {
+		return this.extractionStore.commitJob({
+			jobId: input.jobId,
+			progress: input.progress,
+			operations: input.operations,
+			applyEffects: () => {
+				this.applyExtractionEffects(input.jobId, input.effects);
+				if (this.scope === "project" && input.progress.processedThroughSequence >= 0) {
+					this.capsuleStore.recoverPendingEmergencyCapsulesThrough({
+						sessionId: input.progress.sessionId,
+						branchId: input.progress.branchId,
+						endSequence: input.progress.processedThroughSequence,
+						actor: "system",
+						summary: `Raw Memory Extraction recovered through sequence ${input.progress.processedThroughSequence}`,
+					});
+				}
+			},
+			beforeCommitStep: input.beforeCommitStep,
+		});
+	}
+
+	commitExtractionJob(input: {
+		jobId: string;
+		progress: ExtractionProgress;
+		operations: readonly ExtractionOperationCommit[];
+	}) {
+		return this.extractionStore.commitJob(input);
+	}
+
+	createMemoryChangeSet(input: CreateMemoryChangeSetInput) {
+		return this.managementStore.createChangeSet(input);
+	}
+
+	getMemoryChangeSet(id: string) {
+		return this.managementStore.getChangeSet(id);
+	}
+
+	listMemoryChangeSets(options?: { status?: MemoryChangeSetStatus; limit?: number }) {
+		return this.managementStore.listChangeSets(options);
+	}
+
+	transitionMemoryChangeSet(input: TransitionMemoryChangeSetInput) {
+		return this.managementStore.transitionChangeSet(input);
+	}
+
+	listMemoryManagementAudit(changeSetId?: string, limit?: number) {
+		return this.managementStore.listAudit(changeSetId, limit);
+	}
+
+	commitManagedOperations<T>(input: {
+		changeSetId: string;
+		actor: "user" | "memory-llm" | "manual-ui";
+		summary: string;
+		apply: () => T;
+	}) {
+		return this.withTransaction(() => {
+			const result = input.apply();
+			const changeSet = this.managementStore.transitionChangeSet({
+				id: input.changeSetId,
+				expectedStatus: "awaiting-confirmation",
+				status: "committed",
+				actor: input.actor,
+				summary: input.summary,
+			});
+			return { result, changeSet };
+		});
+	}
+
 	deleteInjectionAudit(id: string): void {
 		this.withTransaction(() => {
 			this.db.prepare("DELETE FROM injections WHERE id = ?").run(id);
 		});
+	}
+
+	private requireProjectCapsules(): CapsuleStore {
+		if (this.scope !== "project") throw new Error("Only the project MemoryStore can manage Session Capsules");
+		return this.capsuleStore;
+	}
+
+	createCapsule(input: CreateCapsuleInput): SessionCapsule {
+		return this.requireProjectCapsules().createCapsule(input);
+	}
+
+	createFailedCapsule(input: CreateFailedCapsuleInput): SessionCapsule {
+		return this.requireProjectCapsules().createFailedCapsule(input);
+	}
+
+	getCapsule(id: string): SessionCapsule | undefined {
+		return this.requireProjectCapsules().getCapsule(id);
+	}
+
+	listCapsules(options: Parameters<CapsuleStore["listCapsules"]>[0] = {}): SessionCapsule[] {
+		return this.requireProjectCapsules().listCapsules(options);
+	}
+
+	listActiveCapsules(sessionId: string, branchId: string): SessionCapsule[] {
+		return this.requireProjectCapsules().listActiveCapsules(sessionId, branchId);
+	}
+
+	activateCapsule(id: string, actor: CapsuleAuditActor, summary: string): SessionCapsule {
+		return this.requireProjectCapsules().activateCapsule(id, actor, summary);
+	}
+
+	deactivateCapsule(id: string, actor: CapsuleAuditActor, summary: string): SessionCapsule {
+		return this.requireProjectCapsules().deactivateCapsule(id, actor, summary);
+	}
+
+	markCapsuleMemoryCoverageComplete(id: string, actor: CapsuleAuditActor, summary: string): SessionCapsule {
+		return this.requireProjectCapsules().markMemoryCoverageComplete(id, actor, summary);
+	}
+
+	recoverPendingEmergencyCapsulesThrough(input: Parameters<CapsuleStore["recoverPendingEmergencyCapsulesThrough"]>[0]) {
+		return this.requireProjectCapsules().recoverPendingEmergencyCapsulesThrough(input);
+	}
+
+	listCapsuleActivationAudit(capsuleId?: string, limit?: number) {
+		return this.requireProjectCapsules().listActivationAudit(capsuleId, limit);
 	}
 
 	getSchemaVersion(): number {

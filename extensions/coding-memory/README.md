@@ -1,126 +1,59 @@
 # Coding Memory Extension
 
-Review-first long-term memory for Pi with answer-linked suggestions, explicit user confirmation, an interactive terminal manager, project/global scope, deterministic SQLite retrieval, and visible injection audits.
+Coding Memory provides durable project/global memory for Pi through one evidence-backed, recoverable Extraction workflow. It reads raw entries from Pi's active Session branch; generated summaries or assistant-message suffixes are never treated as extraction input.
 
-The same model response that answers the user also emits a hidden, versioned sidecar containing one to three atomic answer summaries. The extension removes that sidecar from the finalized answer, maps each summary to its source response, and stores it temporarily in a project-local pending queue. Pending summaries are never retrieved or injected until the user accepts them.
+## How extraction works
 
-## Run
+Automatic extraction is enabled by default for trusted projects. Nothing calls the Memory LLM for the first four unprocessed real user turns. After the fifth turn settles, the extension sends one bounded Evidence Bundle containing all five complete turns, selected tool results and relevant Active Memory.
 
-Requirements:
+There are exactly three Extraction triggers: the five-turn periodic trigger, the barrier before a requested Capsule, and a range explicitly selected with `/memory extract`. Management chat, tool calls, retries and continuation without a new user request do not count as user turns.
 
-- Node.js 22.19 or newer with `node:sqlite`
-- A trusted Pi project
-- SQLite with FTS5 and the trigram tokenizer
+The Memory LLM can return only typed `create`, `reinforce`, `supersede` or `ignore` operations. Local validation and Policy then decide the result:
 
-From the Package repository root, use Pi's temporary loader while developing:
+- low-risk, well-supported project constraints, decisions, workflows and failures may become Active immediately;
+- reinforcement adds immutable Evidence Occurrences without rewriting Memory content;
+- global changes, supersedes, conflicts, ambiguity, low confidence and manual extraction become Candidates;
+- project-state narration and explicit ignores do not become Memory;
+- secret-bearing or forged operations fail closed.
 
-```bash
-pi -e ./extensions/coding-memory
-```
+Job, Operation, Artifact and Progress changes commit in one project SQLite transaction. A committed extraction key is replay-safe; a generated Job resumes without another LLM call; interrupted Attempts remain visible in diagnostics. Raw LLM responses are not stored.
 
-This development command is temporary. Public users should install a tagged release as documented in the Package root README:
+There is no answer Sidecar, hidden suffix, finalized-message replacement or per-answer fallback. Text such as `<pi-memory-candidates>` in a normal answer remains ordinary text.
 
-```bash
-pi install git:github.com/find1one/pi-coding-memory@v0.1.0
-```
+## Manager and manual extraction
 
-After installation, a normal `pi` startup loads the extension automatically. For a project-only installation, use `pi install -l` from the project root.
+Run `/memory` for the interactive manager. It shows:
 
-## Use the manager
+- the current cursor and number of unprocessed real user turns;
+- the latest Job and Attempt failure diagnostics;
+- Active and Candidate counts;
+- pending Candidates, project/global memories and cross-database recovery records.
 
-Inside Pi, run:
+The manager supports search, filtering, pin/disable/supersede/move/delete actions, a shared retrieval token budget, and Candidate review. `T` toggles five-turn automatic extraction; `B` selects 2,000, 4,000 or 6,000 injected tokens.
 
-```text
-/memory
-```
+`C` opens Memory Assistant. Its conversation is isolated from the main Session and is not Extraction or Capsule input. The assistant emits only a closed set of typed operations. Mutations become immutable ChangeSets with previews, confirmation level, stale-state checks and audit; raw SQL, Cursor mutation and unrestricted Capsule mutation are unavailable.
 
-This opens a Markdown-rendered interactive manager grouped into **current project** and **global** memory. The footer always shows the keys available on the current page.
-
-```text
-# Memory
-
-## 最近回答 · 待确认 1
-
-> ✦ [项目] 项目统一使用 SQLite 保存记忆
-
-## 当前项目 · 2
-
-> 📌 项目统一使用 pnpm
-  ●  提交前运行完整测试
-
-## 全局 · 1
-
-  ●  回复默认使用中文
-
-Enter 查看 · A 最近回答 · / 搜索 · F 筛选 · T 摘要 · ? 帮助 · Esc 关闭
-```
-
-Common controls:
-
-- `Up`/`Down` or `j`/`k`: move the selection
-- `Enter`: inspect or perform the selected action
-- `Esc`: go back or close
-- `A`: select one or more suggestions from recent answers, or enter a memory manually
-- `R`: optional shortcut to the first pending suggestion
-- `T`: toggle answer-linked suggestion capture without leaving the manager
-- `/`: search memory content
-- `F`: filter by scope or status
-- `?`: open conceptual help
-
-Candidates and formal memories share the same arrow-key sequence. `Enter` on a candidate opens a persistent Markdown review page with scope, rationale, confidence, source time, and a redacted source excerpt. From a formal-memory detail page you can edit, pin, disable, supersede, move, or delete directly. Deleting a candidate and permanently deleting a memory both ask for confirmation.
-
-If a project/global operation fails after only one SQLite database changes, the manager shows a **恢复** row before ordinary candidates. `Enter` opens the recorded steps and both record IDs; **自动恢复** inspects the current state and either completes the source-side marker or removes the unfinished destination copy. The operation is idempotent and remains visible until it resolves.
-
-## Answer-linked suggestions
-
-Answer capture is enabled by default for trusted projects. `before_agent_start` adds a compact protocol to the current system prompt. On every successful non-empty final response, the model appends a `<pi-memory-candidates>` JSON suffix containing one to three independently understandable summaries. The model does not judge whether they are worth remembering; the user makes that decision in `/memory`.
-
-Pi allows an extension to replace a finalized message but not an in-progress `message_update`. The suffix can therefore appear briefly at the end of streaming output before it disappears. The cleaned answer is what Pi persists. This accepted limitation avoids a normal second model request.
-
-The proposed content then passes through local validation without a relevance gate:
-
-- likely credentials and secrets are redacted while the candidate remains visible;
-- exact pending fingerprints merge into one logical candidate with an expandable list of answer sources;
-- near-duplicates remain visible with related-memory content and similarity metadata;
-- conflicts may be proposed as a visible supersession rather than overwriting history;
-- source occurrences expire after seven days and the pending queue keeps the 20 most recent logical candidates;
-- accepting or deleting a candidate immediately removes it from the pending list;
-- every candidate must be individually accepted, edited, moved, or deleted.
-
-Pressing `A` opens a newest-first multi-select list. `Space` marks suggestions and `Enter` starts a review queue. Even when several suggestions are selected, each one must be saved to the current project or global scope individually. If no suggestions exist, `A` opens manual entry directly.
-
-Commands:
+Manual extraction uses the same pipeline and always applies `manual-review` Policy:
 
 ```text
-/memory auto
-/memory auto on
-/memory auto off
 /memory extract
+/memory extract current
+/memory extract recent <count>
+/memory extract all
+/memory extract range <startEntryId> <endEntryId>
 ```
 
-When the main answer omits or damages its sidecar, the extension automatically runs the same no-gate structured extractor once for that response. Successful background capture is silent; failures remain visible in `/memory` and emit one warning. `/memory extract` remains an explicit recovery command for the latest settled turn. Turning answer capture off disables automatic sidecars and fallback but not manual memory management, retrieval, or review of existing candidates.
+When a selected range begins after the cursor, Pi offers exactly three choices: organize the preceding gap automatically, explicitly Skip it, or cancel. Skip requires confirmation, stores no conversation body, writes a content-free audit and advances only a consecutive complete-turn prefix. Non-interactive commands cannot bypass this confirmation.
 
-## Scope
+## Capsules and context pressure
 
-- **Current project** memory is available only from the current project. This is the default when adding a memory.
-- **Global** memory is available from every trusted project that loads the extension.
-- Advanced branch-scoped project memory remains available through `--branch` commands.
+Normal Capsule generation waits for Extraction to cover the requested consecutive raw range, then stores an auditable summary and reversibly replaces only that range in the transient model context. Deactivation restores the original Entries on the next request. Capsule text is never an Extraction source.
 
-Retrieval combines eligible project and global memories under one shared project-level token budget. Press `B` in the manager to choose **轻量** (2,000), **普通** (4,000, default), or **长架构** (6,000) tokens.
+When Normal Extraction/Capsule work still cannot keep the next request below the hard context threshold, Pi may request one-time interactive authorization for an Emergency Capsule. Declining or lacking an interactive UI fails closed. An Emergency Capsule records pending Memory coverage, never advances the Cursor, and remains reviewable.
 
-## Help
+## Other commands
 
-Use `?` in the manager or run:
-
-```text
-/memory help
-```
-
-The main help page explains scope, recall, pinned state, disabled state, and common actions. Raw command grammar is kept in its advanced section.
-
-## Advanced commands
-
-The original command workflow remains supported. Commands target project memory unless `--global` is present.
+Commands target project memory unless `--global` is present. `--global` and `--branch` cannot be combined.
 
 ```text
 /memory add [--global|--branch] <type> <content>
@@ -133,70 +66,30 @@ The original command workflow remains supported. Commands target project memory 
 /memory delete [--global] <id>
 /memory keywords [--global] <id> <comma-separated-keywords>
 /memory auto on|off
-/memory extract
 ```
 
-`--global` and `--branch` cannot be combined. ID-based commands never search the other scope implicitly.
+Memory types are `general`, `architecture_decision`, `technical_constraint`, `failure`, `project_state` and `workflow`.
 
-Internal types are:
+## Retrieval and storage
 
-- `general`
-- `architecture_decision`
-- `technical_constraint`
-- `failure`
-- `project_state`
-- `workflow`
+Active memories are restricted by project/global scope and optional Git branch. Pinned memories rank first; other memories require explicit keyword or SQLite FTS5 trigram matches. Complete records share one project-level token budget and are injected ephemerally through Pi's `context` event. Each non-empty injection creates an immutable SQLite snapshot audit and a Pi custom audit entry.
 
-Interactive additions use `general`; ordinary users do not need to choose a type or manage keywords.
+Project data lives at `<project>/.pi/memory/memory.sqlite3`; global data uses the configured Pi agent directory under `memory/memory.sqlite3`. SQLite enables WAL, foreign keys and a three-second busy timeout. Existing v1–v6 databases migrate through schema v10 without inventing extraction progress, typed Jobs, ChangeSets or Capsules. Historical extraction-run tables remain read-only migration/audit compatibility data; current writes use typed Job/Attempt/Operation lineage.
 
-Examples:
+Candidate evidence expires after seven days and the pending queue is bounded. Secret detection is defense in depth, not a guarantee: do not put credentials in conversations or memories, and decide explicitly whether `.pi/memory/` should be ignored or version-controlled.
 
-```text
-/memory add technical_constraint Do not change the public API
-/memory add --global general Reply in Chinese by default
-/memory add --branch project_state The migration is blocked by issue 42
-/memory keywords mem_123 public API,compatibility
+For a filesystem backup, stop Pi first and copy `memory.sqlite3` together with any `memory.sqlite3-wal` and `memory.sqlite3-shm` files. Restore the matching set only while Pi is stopped, then run `/memory` and inspect Workflow diagnostics. Jobs interrupted by shutdown are recorded and retried from raw Session Entries; retry/split is bounded, generated Jobs resume without another LLM call, and atomic commit prevents partial artifacts or Cursor movement.
+
+## Development
+
+Requirements are Node.js 22.19 or newer, a trusted Pi project, SQLite FTS5 and the trigram tokenizer.
+
+```bash
+pi -e ./extensions/coding-memory
+npm test
+./scripts/pi-memory-smoke.sh
 ```
 
-## Retrieval and injection
+The smoke script uses a temporary project, agent directory and Session directory; it loads the extension offline, invokes `/memory help`, verifies output and exits cleanly.
 
-Active memories are restricted by scope and, for branch-scoped project records, the current Git branch. Pinned memories rank first. Other memories are recalled through explicit keyword matching and SQLite FTS5 trigram search, which supports continuous English and Chinese text.
-
-Each model call gets at most the selected 2,000, 4,000, or 6,000 estimated tokens of complete memories. Individual records are never truncated. Memory context is added ephemerally through Pi's `context` event, so old copies do not accumulate in session history.
-
-Every non-empty injection writes:
-
-- an immutable project SQLite audit containing memory snapshots, scope, scores, reasons, order, and token estimates;
-- a Pi custom entry showing the same information when expanded in the TUI.
-
-## Storage and privacy
-
-Project memory and its injection audits:
-
-```text
-<project>/.pi/memory/memory.sqlite3
-```
-
-Global memory:
-
-```text
-~/.pi/agent/memory/memory.sqlite3
-```
-
-The configured Pi agent directory is used when it differs from `~/.pi/agent`.
-
-SQLite uses WAL mode, foreign keys, a three-second busy timeout, and schema migrations through `PRAGMA user_version`. Existing schema-v1 through schema-v5 databases migrate automatically to v6 without discarding records or audits. Schema v6 stores repeated answer occurrences under one logical pending candidate and records unresolved cross-database recovery operations.
-
-Normal automatic capture uses the already-running Pi model response and does not make a second provider request. The extension stores approved memory, pending candidates, exact source-answer mappings, redacted source excerpts, capture/fallback diagnostics, review outcomes, and shortened prompt excerpts for injection audits. Rejected, overflowed, and expired candidate bodies are deleted while a content-free review audit remains. It does not edit `.gitignore`.
-
-Do not commit either database if it contains secrets or private project history. Decide explicitly whether the project `.pi/memory/` directory should be private, ignored, or version-controlled.
-
-## Limitations
-
-- Node-only; runtimes without `node:sqlite` are unsupported.
-- No embeddings, vector database, knowledge graph, or remote synchronization.
-- Secret detection is defense in depth, not a guarantee; do not paste credentials into conversations or memories.
-- A model may omit, truncate, or malform the sidecar. The extension hides the reserved suffix and automatically attempts one fallback extraction; this never invalidates the human answer. `/memory extract` remains available as explicit recovery.
-- The sidecar may be briefly visible during streaming because Pi only permits replacement of the finalized assistant message.
-- FTS trigram queries require at least three Unicode characters. Shorter concepts need an explicit keyword, exact substring search in the manager, or a pinned memory.
-- Git branch detection failure disables branch-scoped recall but leaves project-wide and global memories available.
+Current limitations: Node-only, no embeddings/vector database, remote sync, built-in encryption or automatic cross-device backup. Emergency authorization is deliberately one-time rather than permanent.

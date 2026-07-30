@@ -1,17 +1,11 @@
 import { createHash } from "node:crypto";
-import type { ProposedMemoryCandidate } from "./memory-extractor.ts";
-import type {
-	AddMemoryCandidateInput,
-	MemoryGenerationMode,
-	MemoryRecord,
-	MemoryScope,
-	MemoryType,
-} from "./memory-store.ts";
-import type { ScopedMemoryStore } from "./scoped-memory-store.ts";
+import type { MemoryScope, MemoryType } from "./memory-store.ts";
 
 export interface SecretMatch {
 	kind: string;
 	value: string;
+	start: number;
+	end: number;
 }
 
 const SECRET_PATTERNS: Array<{ kind: string; pattern: RegExp }> = [
@@ -42,12 +36,21 @@ export function candidateFingerprint(scope: MemoryScope, type: MemoryType, conte
 		.digest("hex");
 }
 
+export function reinforceCandidateFingerprint(scope: MemoryScope, targetMemoryId: string): string {
+	const target = targetMemoryId.trim();
+	if (!target) throw new TypeError("Reinforce target Memory ID must be non-empty");
+	return createHash("sha256").update(`reinforce\n${scope}\n${target}`).digest("hex");
+}
+
 export function findLikelySecrets(value: string): SecretMatch[] {
 	const matches: SecretMatch[] = [];
 	for (const { kind, pattern } of SECRET_PATTERNS) {
 		pattern.lastIndex = 0;
 		for (const match of value.matchAll(pattern)) {
-			if (match[0]) matches.push({ kind, value: match[0] });
+			if (match[0]) {
+				const start = match.index ?? 0;
+				matches.push({ kind, value: match[0], start, end: start + match[0].length });
+			}
 		}
 	}
 	return matches;
@@ -84,71 +87,4 @@ export function trigramJaccard(left: string, right: string): number {
 	}
 	const union = leftTerms.size + rightTerms.size - intersection;
 	return union === 0 ? 0 : intersection / union;
-}
-
-export interface ConsolidationContext {
-	store: ScopedMemoryStore;
-	proposals: ProposedMemoryCandidate[];
-	sessionId: string;
-	entryId?: string;
-	sourceExcerpt: string;
-	now?: Date;
-	generationMode?: MemoryGenerationMode;
-	sourceResponseTimestamp?: number;
-	sourceResponseFingerprint?: string;
-}
-
-export interface ConsolidationResult {
-	candidates: AddMemoryCandidateInput[];
-}
-
-function mostSimilarMemory(content: string, memories: MemoryRecord[]): { memory?: MemoryRecord; similarity: number } {
-	let best: MemoryRecord | undefined;
-	let similarity = 0;
-	for (const memory of memories) {
-		const score = trigramJaccard(content, memory.content);
-		if (score > similarity) {
-			best = memory;
-			similarity = score;
-		}
-	}
-	return { memory: best, similarity };
-}
-
-export function consolidateMemoryCandidates(context: ConsolidationContext): ConsolidationResult {
-	const now = context.now ?? new Date();
-	const expiresAt = new Date(now.getTime() + context.store.getCandidateTtlDays() * 86_400_000).toISOString();
-	const active = context.store.listActiveMemories();
-	const candidates: AddMemoryCandidateInput[] = [];
-
-	for (const proposal of context.proposals.slice(0, 3)) {
-		const content = redactLikelySecrets(proposal.content);
-		const fingerprint = candidateFingerprint(proposal.scope, proposal.type, content);
-		const scopedMemories = active.filter((memory) => memory.scope === proposal.scope);
-		const target = proposal.targetMemoryId
-			? scopedMemories.find((memory) => memory.id === proposal.targetMemoryId)
-			: undefined;
-		const action = proposal.action === "supersede" && target ? "supersede" : "create";
-		const related = mostSimilarMemory(content, scopedMemories);
-		candidates.push({
-			proposedType: proposal.type,
-			proposedScope: proposal.scope,
-			proposedAction: action,
-			targetMemoryId: action === "supersede" ? target?.id : undefined,
-			content,
-			normalizedFingerprint: fingerprint,
-			confidence: proposal.confidence,
-			rationale: redactLikelySecrets(proposal.rationale),
-			sourceSessionId: context.sessionId,
-			sourceEntryId: context.entryId,
-			sourceExcerpt: redactLikelySecrets(context.sourceExcerpt).slice(0, 1000),
-			relatedMemoryId: related.memory?.id,
-			similarity: related.memory ? related.similarity : undefined,
-			expiresAt,
-			generationMode: context.generationMode,
-			sourceResponseTimestamp: context.sourceResponseTimestamp,
-			sourceResponseFingerprint: context.sourceResponseFingerprint,
-		});
-	}
-	return { candidates };
 }

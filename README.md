@@ -1,6 +1,6 @@
-# Pi Coding Memory
+# Pi Memory Management System
 
-Review-first long-term memory extension for [Pi](https://github.com/earendil-works/pi). It stores accepted memories in SQLite, recalls relevant project and global context, and provides the `/memory` manager.
+Evidence-backed long-term memory and reversible context management for [Pi](https://github.com/earendil-works/pi). It batches five real user turns through one recoverable Extraction pipeline, automatically activates only low-risk project memories, keeps ambiguous or high-impact changes as reviewable Candidates, composes Normal or explicitly authorized Emergency Capsules, and provides a conversational `/memory` manager backed by typed ChangeSets.
 
 ## Install
 
@@ -34,7 +34,13 @@ Trust the project when Pi asks; project-local resources run only after trust is 
 
 ## Use
 
-Inside Pi, run `/memory` to review suggestions, save memories, search, filter, and control automatic extraction. Project data is stored at `.pi/memory/memory.sqlite3`; global data is stored at `~/.pi/agent/memory/memory.sqlite3`.
+Inside Pi, run `/memory` to inspect the extraction Cursor and diagnostics, review Candidates, save memories, search, filter, chat with Memory Assistant, and control five-turn automatic extraction. Extraction runs only after five complete real user turns, as a Capsule prerequisite, or for a user-selected manual range. Manual results always become Candidates. A selected range cannot jump the Cursor silently: Pi asks whether to organize the preceding gap, explicitly Skip it with a content-free audit, or cancel.
+
+Only Active Memory participates in retrieval. Low-risk, well-supported project constraints, decisions, workflows, and failures may become Active automatically; global, conflicting, ambiguous, low-confidence, superseding, and manually extracted changes stay Candidate until reviewed. Memory Assistant cannot issue SQL or mutate the Cursor: it proposes typed operations, shows a ChangeSet preview, requires confirmation, and rejects stale previews.
+
+Normal Capsules cover only a safe consecutive range through the Cursor. If the next request would still cross the hard context threshold, Pi can ask once for an Emergency Capsule; rejection stops the operation, approval does not advance the Cursor. Capsule composition is reversible and never rewrites the raw Session.
+
+There is no per-answer Sidecar. Ordinary assistant text is never rewritten or parsed as a memory protocol. Project data is stored at `.pi/memory/memory.sqlite3`; global data is stored at `~/.pi/agent/memory/memory.sqlite3`. Stop Pi before copying a database and copy the SQLite database together with any `-wal` and `-shm` files; restore the same set while Pi is stopped. Secret detection is defense in depth, so credentials do not belong in Sessions or Memory.
 
 ## Development
 
@@ -44,7 +50,16 @@ Use Pi's temporary loader while developing locally:
 pi -e ./extensions/coding-memory
 ```
 
+Run tests and the isolated lifecycle smoke check with:
+
+```bash
+npm test
+./scripts/pi-memory-smoke.sh
+```
+
 The `-e` command is only for development. Public users should install a tagged package as described above.
+
+Release behavior changes and reproducible acceptance evidence are recorded in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ## License and attribution
 

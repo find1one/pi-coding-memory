@@ -1,16 +1,19 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Key, Markdown, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
-import { candidateFingerprint } from "./candidate-consolidator.ts";
+import { redactLikelySecrets } from "./candidate-consolidator.ts";
 import {
 	candidateReviewMarkdown,
 	extractionDiagnosticMarkdown,
+	extractionHistoryDetailMarkdown,
+	extractionHistoryListMarkdown,
 	managerListMarkdown,
 	queuedCandidateReviewMarkdown,
 	recentSuggestionPickerMarkdown,
 	recoveryMarkdown,
 	replacementPickerMarkdown,
 	tokenBudgetMarkdown,
+	memoryAssistantMarkdown,
 } from "./memory-manager-markdown.ts";
 import {
 	buildManagerRows,
@@ -22,6 +25,7 @@ import {
 	replacementMemoryOptions,
 	resolveSelectedIndex,
 	selectedKeyAfterRemoval,
+	type MemoryWorkflowDiagnostics,
 } from "./memory-manager-model.ts";
 import {
 	MEMORY_TYPES,
@@ -31,8 +35,20 @@ import {
 	type MemoryScope,
 	type MemorySource,
 } from "./memory-store.ts";
+import type { MemoryManagementOperation } from "./management/memory-change-set.ts";
+import type { MemoryAssistant } from "./management/memory-assistant.ts";
+import {
+	type MemoryMutationCommitResult,
+	MemoryMutationCoordinator,
+} from "./management/mutation-coordinator.ts";
+import {
+	buildWorkflowDiagnostics,
+	type WorkflowFallbackDiagnostic,
+} from "./workflow/workflow-diagnostics.ts";
+import type { SchedulerLifecycleSnapshot } from "./workflow/task-scheduler.ts";
 import { buildFtsQuery, MEMORY_TOKEN_BUDGET_OPTIONS, type MemoryTokenBudget } from "./retrieval.ts";
 import type { MemoryListItem, ScopedMemoryStore } from "./scoped-memory-store.ts";
+import type { MemoryChangeSet } from "./storage/management-store.ts";
 
 type ManagerPage =
 	| "list"
@@ -45,7 +61,10 @@ type ManagerPage =
 	| "diagnostic"
 	| "recovery"
 	| "filter"
-	| "help";
+	| "chat"
+	| "help"
+	| "history"
+	| "history-detail";
 
 interface ManagerState {
 	page: ManagerPage;
@@ -62,6 +81,11 @@ interface ManagerState {
 	replacementFor?: MemoryRecord;
 	replacementIndex: number;
 	budgetIndex: number;
+	historyIndex: number;
+	historyResultIndex: number;
+	selectedHistoryJobId?: string;
+	expandedHistoryResultIndex?: number;
+	detailReturnPage?: "list" | "history-detail";
 }
 
 type ManagerAction =
@@ -70,6 +94,7 @@ type ManagerAction =
 	| { type: "toggleAuto" }
 	| { type: "setTokenBudget"; tokenBudget: MemoryTokenBudget }
 	| { type: "search" }
+	| { type: "chatPrompt" }
 	| { type: "acceptCandidate"; candidate: MemoryCandidate; scope: MemoryScope; fromQueue: boolean }
 	| { type: "editCandidate"; candidate: MemoryCandidate; fromQueue: boolean; acceptAfterEdit: boolean }
 	| { type: "changeCandidateScope"; candidate: MemoryCandidate }
@@ -85,9 +110,69 @@ type ManagerAction =
 
 interface MemoryManagerOptions {
 	store: ScopedMemoryStore;
+	coordinator: MemoryMutationCoordinator;
 	ctx: ExtensionCommandContext;
 	source: MemorySource;
 	initialPage?: ManagerPage;
+	workflowIdentity?: { sessionId: string; branchId: string };
+	workflowScheduler?: () => SchedulerLifecycleSnapshot;
+	workflowFallback?: () => WorkflowFallbackDiagnostic | undefined;
+	createAssistant?: () => MemoryAssistant;
+}
+
+export async function reviewAndCommitMemoryOperations(input: {
+	readonly coordinator: MemoryMutationCoordinator;
+	readonly ctx: ExtensionCommandContext;
+	readonly operations: readonly MemoryManagementOperation[];
+}): Promise<MemoryMutationCommitResult | undefined> {
+	const draft = input.coordinator.createDraft(input.operations, "manual-ui");
+	return reviewAndCommitMemoryChangeSet({ coordinator: input.coordinator, ctx: input.ctx, changeSet: draft });
+}
+
+function changeSetReviewBody(changeSet: MemoryChangeSet): string {
+	const preview = changeSet.operations.map((operation) => JSON.stringify(operation.afterPreview, null, 2)).join("\n\n");
+	const scopes = [...new Set(changeSet.operations.flatMap((operation) => {
+		const typed = operation.typedOperation;
+		return typed.scope === "project" || typed.scope === "global" ? [typed.scope] : [];
+	}))];
+	const details = [
+		`ChangeSet: ${changeSet.id}`,
+		`目标数量: ${changeSet.operations.length}`,
+		`Scope: ${scopes.length > 0 ? scopes.join(", ") : "project"}`,
+	];
+	if (changeSet.riskLevel === "strong") details.push("不可逆影响: 此操作可能永久删除、替代或跨范围移动数据。提交后不能自动撤销。");
+	return `${details.join("\n")}\n\n${preview}`;
+}
+
+export async function reviewAndCommitMemoryChangeSet(input: {
+	readonly coordinator: MemoryMutationCoordinator;
+	readonly ctx: ExtensionCommandContext;
+	readonly changeSet: MemoryChangeSet;
+}): Promise<MemoryMutationCommitResult | undefined> {
+	const draft = input.changeSet;
+	if (draft.status !== "draft") throw new Error(`Memory ChangeSet is not a draft: ${draft.id}`);
+	input.coordinator.requestConfirmation(draft.id, draft.createdBy);
+	const preview = changeSetReviewBody(draft);
+	if (!input.ctx.hasUI) {
+		input.coordinator.reject(draft.id, "manual-ui", "Interactive confirmation was unavailable");
+		throw new Error(`Memory mutation requires interactive confirmation. ChangeSet ${draft.id} was rejected.\n${preview}`);
+	}
+	let confirmed: boolean;
+	if (draft.riskLevel === "strong") {
+		const phrase = `CONFIRM ${draft.id}`;
+		const typed = await input.ctx.ui.input(`强确认 · ${draft.summary}\n${preview}`, phrase);
+		confirmed = typed?.trim() === phrase;
+	} else {
+		confirmed = await input.ctx.ui.confirm(draft.summary, preview);
+	}
+	if (!confirmed) {
+		input.coordinator.reject(draft.id, "user", "User rejected the ChangeSet preview");
+		return undefined;
+	}
+	const result = await input.coordinator.commit(draft.id, { level: draft.riskLevel, actor: "user" });
+	if (result.status === "stale") input.ctx.ui.notify("Memory 已变化；旧预览已失效，请重新操作并确认。", "warning");
+	else if (result.status === "failed") input.ctx.ui.notify("Memory 变更失败；未提交的同库变更已回滚。", "warning");
+	return result;
 }
 
 const FILTERS = MEMORY_FILTERS;
@@ -99,10 +184,14 @@ Memory 用来保存希望 Agent 在以后的对话中继续遵守的信息。
 ## 快捷键
 
 - \`↑↓\` / \`j/k\` 移动 · \`Enter\` 打开或确认 · \`Esc\` 返回、清除条件或关闭
-- \`A\` 添加或审核最近回答 · \`R\` 打开第一条待确认建议 · \`T\` 切换回答摘要
+- \`A\` 添加或审核候选 · \`R\` 打开第一条待确认建议 · \`T\` 切换五回合自动整理
 - \`B\` 切换记忆预算 · \`/\` 搜索 · \`F\` 筛选 · \`?\` 查看此帮助
 
-主模型会在回答的同时生成少量记忆建议。建议只进入**待确认**，不会自动影响 Agent；你接受后才会成为正式记忆。
+系统只在三种条件下整理原始对话：每完成五个真实用户回合、Capsule 前置 barrier、或用户通过 \`/memory extract\` 手动指定范围。管理对话、工具调用、重试和 continuation 不计回合。
+
+自动整理中，低风险且证据充分的项目约束、决策、流程和失败可成为 **Active**；全局、高影响、冲突、低置信度和全部手动整理结果进入 **Candidate**。Candidate 不会注入主 Agent。
+
+每个 Session 分支用单调 **Cursor** 标记已连续处理范围。手动范围跨过 gap 时只能先自动整理 gap、明确确认 **Skip**，或取消；Skip 只写 content-free audit。
 
 ## 保存在哪里？
 
@@ -124,6 +213,10 @@ Agent 会根据当前任务自动寻找相关记忆。固定记忆会被优先�
 
 > 按 \`Enter\` 展开高级命令
 
+**Normal Capsule** 只覆盖 Cursor 内安全连续区间；预计硬溢出时才会请求一次性授权 **Emergency Capsule**，且 Emergency 不推进 Cursor。停用 Capsule 会恢复原始 Entry；系统从不改写或删除原始 Session。
+
+与 Memory Assistant 对话产生的 mutation 先形成 typed **ChangeSet**，展示 preview 后才确认提交；高风险操作要求强确认，过期 preview 会标记 stale。
+
 普通使用不需要记住命令语法。`;
 
 const ADVANCED_HELP_MARKDOWN = `## 高级命令
@@ -136,7 +229,11 @@ const ADVANCED_HELP_MARKDOWN = `## 高级命令
 
 \`/memory supersede|keywords [--global] ...\`
 
-\`/memory auto on|off\` · \`/memory extract\`
+\`/memory auto on|off\` · \`/memory extract [current|recent <count>|all|range <start> <end>]\`
+
+\`/memory capsule <startEntryId> <endEntryId>\`
+
+\`/memory capsules [active|inactive|failed|all]\` · \`/memory capsule-show|capsule-deactivate <id>\`
 
 不带 \`--global\` 时，命令只操作当前项目。`;
 
@@ -222,7 +319,7 @@ function filterMarkdown(selectedIndex: number, current: MemoryFilter): string {
 
 async function promptForNewMemory(
 	ctx: ExtensionCommandContext,
-	store: ScopedMemoryStore,
+	coordinator: MemoryMutationCoordinator,
 	source: MemorySource,
 ): Promise<MemoryRecord | undefined> {
 	const content = await ctx.ui.editor("添加记忆 · 希望 Agent 以后记住什么？");
@@ -236,8 +333,17 @@ async function promptForNewMemory(
 	]);
 	if (!choice || choice === "取消") return undefined;
 	const scope: MemoryScope = choice.startsWith("全局") ? "global" : "project";
-	let memory = store.addMemory(scope, { type: "general", content, source });
-	if (choice.endsWith("固定")) memory = store.setPinned(scope, memory.id, true);
+	const result = await reviewAndCommitMemoryOperations({
+		coordinator,
+		ctx,
+		operations: [{
+			kind: "create-memory", scope, type: "general", content, source,
+			pinned: choice.endsWith("固定"),
+		}],
+	});
+	if (result?.status !== "committed") return undefined;
+	const memory = result.results?.[0] as MemoryRecord | undefined;
+	if (!memory) return undefined;
 	ctx.ui.notify(`已保存到${scopeLabel(scope)}`, "info");
 	return memory;
 }
@@ -250,6 +356,7 @@ async function runAction(
 				| "close"
 				| "add"
 				| "search"
+				| "chatPrompt"
 				| "toggleAuto"
 				| "setTokenBudget"
 				| "acceptCandidate"
@@ -262,39 +369,52 @@ async function runAction(
 	>,
 	options: MemoryManagerOptions,
 ): Promise<MemoryRecord | undefined> {
-	const { ctx, store } = options;
+	const { coordinator, ctx } = options;
 	const { memory } = action;
 	switch (action.type) {
 		case "edit": {
 			const content = await ctx.ui.editor("编辑记忆", memory.content);
 			if (content === undefined) return memory;
-			return store.editMemory(memory.scope, memory.id, content);
+			const result = await reviewAndCommitMemoryOperations({
+				coordinator, ctx, operations: [{ kind: "edit-memory", scope: memory.scope, memoryId: memory.id, content }],
+			});
+			return result?.status === "committed" ? result.results?.[0] as MemoryRecord : memory;
 		}
-		case "pin":
-			return store.setPinned(memory.scope, memory.id, !memory.pinned);
-		case "status":
-			return store.setStatus(memory.scope, memory.id, memory.status === "disabled" ? "active" : "disabled");
+		case "pin": {
+			const result = await reviewAndCommitMemoryOperations({
+				coordinator, ctx, operations: [{ kind: "set-pinned", scope: memory.scope, memoryId: memory.id, pinned: !memory.pinned }],
+			});
+			return result?.status === "committed" ? result.results?.[0] as MemoryRecord : memory;
+		}
+		case "status": {
+			const result = await reviewAndCommitMemoryOperations({
+				coordinator, ctx, operations: [{
+					kind: "set-status", scope: memory.scope, memoryId: memory.id,
+					status: memory.status === "disabled" ? "active" : "disabled",
+				}],
+			});
+			return result?.status === "committed" ? result.results?.[0] as MemoryRecord : memory;
+		}
 		case "replaceWithExisting": {
-			const confirmed = await ctx.ui.confirm(
-				"用所选记忆替代？",
-				`“${summary(memory.content, 80)}”将停止生效，改为使用“${summary(action.replacement.content, 80)}”。所选记忆的内容和历史不会改变。`,
-			);
-			return confirmed
-				? store.replaceMemoryWithExisting(memory.scope, memory.id, action.replacement.scope, action.replacement.id)
-				: memory;
+			const result = await reviewAndCommitMemoryOperations({
+				coordinator, ctx, operations: [{
+					kind: "replace-memory", scope: memory.scope, memoryId: memory.id,
+					replacementScope: action.replacement.scope, replacementMemoryId: action.replacement.id,
+				}],
+			});
+			return result?.status === "committed" ? result.results?.[0] as MemoryRecord : memory;
 		}
 		case "move": {
-			const destination = memory.scope === "project" ? "全局" : "当前项目";
-			const confirmed = await ctx.ui.confirm(`移动到${destination}？`, "作用范围会立即改变，原位置的记录将被移除。");
-			return confirmed ? store.moveMemory(memory.scope, memory.id) : memory;
+			const result = await reviewAndCommitMemoryOperations({
+				coordinator, ctx, operations: [{ kind: "move-memory", scope: memory.scope, memoryId: memory.id }],
+			});
+			return result?.status === "committed" ? result.results?.[0] as MemoryRecord : memory;
 		}
 		case "delete": {
-			const confirmed = await ctx.ui.confirm(
-				"删除记忆？",
-				`“${summary(memory.content, 80)}”\n\n删除后无法恢复。通常更建议暂时禁用。`,
-			);
-			if (!confirmed) return memory;
-			store.deleteMemory(memory.scope, memory.id);
+			const result = await reviewAndCommitMemoryOperations({
+				coordinator, ctx, operations: [{ kind: "delete-memory", scope: memory.scope, memoryId: memory.id }],
+			});
+			if (result?.status !== "committed") return memory;
 			ctx.ui.notify("记忆已删除", "info");
 			return undefined;
 		}
@@ -303,6 +423,7 @@ async function runAction(
 
 export async function showMemoryManager(options: MemoryManagerOptions): Promise<void> {
 	const { ctx, store } = options;
+	const assistant = options.createAssistant?.();
 	const state: ManagerState = {
 		page: options.initialPage ?? "list",
 		filter: "all",
@@ -316,6 +437,8 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 		pickerIndex: 0,
 		replacementIndex: 0,
 		budgetIndex: 0,
+		historyIndex: 0,
+		historyResultIndex: 0,
 	};
 	const finishReviewQueue = () => {
 		ctx.ui.notify(
@@ -328,6 +451,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 		state.checkedCandidateIds.clear();
 	};
 
+	try {
 	while (true) {
 		store.cleanupExpiredCandidates();
 		const pendingCandidates = store.listPendingCandidates();
@@ -340,8 +464,45 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 		if (state.page === "queue" && state.reviewIndex >= state.reviewQueue.length) finishReviewQueue();
 		const autoExtractEnabled = store.isAutoExtractEnabled();
 		const tokenBudget = store.getMemoryTokenBudget() as MemoryTokenBudget;
-		const latestExtraction = store.getLatestExtractionRun();
 		const allItems = store.listItems(ctx.sessionManager.getSessionId());
+		let historyError: string | undefined;
+		let history = [] as ReturnType<ScopedMemoryStore["listExtractionHistory"]>;
+		try {
+			history = store.listExtractionHistory(20);
+		} catch (error) {
+			const redacted = redactLikelySecrets(error instanceof Error ? error.message : String(error)) || "读取失败";
+			historyError = [...redacted].slice(0, 160).join("");
+		}
+		if (history.length > 0) {
+			const stableIndex = state.selectedHistoryJobId
+				? history.findIndex((item) => item.job.id === state.selectedHistoryJobId)
+				: -1;
+			state.historyIndex = stableIndex >= 0
+				? stableIndex
+				: Math.min(state.historyIndex, history.length - 1);
+			state.selectedHistoryJobId = history[state.historyIndex]?.job.id;
+		} else {
+			state.historyIndex = 0;
+			state.selectedHistoryJobId = undefined;
+		}
+		const latestJob = store.listRecentExtractionJobs().find((job) =>
+			!options.workflowIdentity ||
+			(job.sessionId === options.workflowIdentity.sessionId && job.branchId === options.workflowIdentity.branchId));
+		const diagnostics: MemoryWorkflowDiagnostics = buildWorkflowDiagnostics({
+			scheduler: options.workflowScheduler?.(),
+			progress: options.workflowIdentity
+				? store.getExtractionProgress(options.workflowIdentity.sessionId, options.workflowIdentity.branchId)
+				: undefined,
+			latestJob,
+			latestAttempts: latestJob ? store.listExtractionAttempts(latestJob.id) : [],
+			capsules: store.project.listCapsules({
+				...(options.workflowIdentity ? options.workflowIdentity : {}),
+				limit: 100,
+			}),
+			fallback: options.workflowFallback?.(),
+			activeCount: store.listMemories("active").length,
+			candidateCount: pendingCandidates.length,
+		});
 		const ftsQuery = buildFtsQuery(state.query);
 		const ftsMemoryKeys = new Set(
 			ftsQuery ? store.searchFts(ftsQuery).map((item) => `${item.scope}:${item.memoryId}`) : [],
@@ -349,8 +510,9 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 		const rows = buildManagerRows({
 			items: allItems,
 			candidates: pendingCandidates,
+			history,
 			recoveries,
-			latestRun: latestExtraction,
+			diagnostics,
 			filter: state.filter,
 			query: state.query,
 			ftsMemoryKeys,
@@ -376,10 +538,27 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 		const action = await ctx.ui.custom<ManagerAction>((tui, theme, keybindings, done) => ({
 			render(width: number) {
 				const selectedRow = rows[selectedIndex];
+				const selectedHistory = history[state.historyIndex];
 				if (state.page === "list" && selectedRow) state.selectedKey = selectedRow.key;
 				let source: string;
 				let footer: string[];
-				if (state.page === "detail") {
+				if (state.page === "history") {
+					source = extractionHistoryListMarkdown(history, state.historyIndex);
+					footer = ["↑↓ 选择 · Enter 查看 · Esc 返回 Memory"];
+				} else if (state.page === "history-detail") {
+					source = extractionHistoryDetailMarkdown(
+						selectedHistory,
+						state.historyResultIndex,
+						state.expandedHistoryResultIndex,
+					);
+					footer = [selectedHistory?.results.length ? "↑↓ 选择 · Enter 打开/展开 · Esc 返回历史" : "Esc 返回历史"];
+				} else if (state.page === "chat") {
+					source = memoryAssistantMarkdown({
+						transcript: assistant?.getTranscript() ?? [],
+						available: Boolean(assistant),
+					});
+					footer = [assistant ? "Enter 输入 · Esc 返回列表" : "Esc 返回列表"];
+				} else if (state.page === "detail") {
 					const item = selectedRow?.kind === "memory" ? selectedRow.item : undefined;
 					source = detailMarkdown(item, actionIndex, showAdvancedDetails);
 					footer = ["↑↓ 选择 · Enter 确认 · Esc 返回"];
@@ -410,7 +589,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 					);
 					footer = ["↑↓ 选择 · Enter 确认 · Esc 返回选择"];
 				} else if (state.page === "diagnostic") {
-					source = extractionDiagnosticMarkdown(latestExtraction);
+					source = extractionDiagnosticMarkdown(diagnostics);
 					footer = ["Esc 返回 · /memory extract 手动重试"];
 				} else if (state.page === "recovery") {
 					const recovery = selectedRow?.kind === "recovery" ? selectedRow.recovery : undefined;
@@ -429,12 +608,13 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 						projectCount: allItems.filter((item) => item.memory.scope === "project").length,
 						globalCount: allItems.filter((item) => item.memory.scope === "global").length,
 						pendingCount: pendingCandidates.length,
-						autoCaptureEnabled: autoExtractEnabled,
+						autoExtractionEnabled: autoExtractEnabled,
 						tokenBudget,
-						latestRun: latestExtraction,
+						diagnostics,
 						filter: state.filter,
 						query: state.query,
 						globalError: store.globalError,
+						historyError,
 						recoveryCount: recoveries.length,
 						totalItemCount: allItems.length,
 					});
@@ -452,6 +632,57 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 					keybindings.matches?.(data, "tui.select.confirm") || matchesKey(data, Key.enter) || data === "\n";
 				const escapePressed = keybindings.matches?.(data, "tui.select.cancel") || matchesKey(data, Key.escape);
 
+				if (state.page === "history") {
+					if (escapePressed || history.length === 0) state.page = "list";
+					else if (down) state.historyIndex = (state.historyIndex + 1) % history.length;
+					else if (up) state.historyIndex = (state.historyIndex - 1 + history.length) % history.length;
+					else if (enter) {
+						state.page = "history-detail";
+						state.historyResultIndex = 0;
+						state.expandedHistoryResultIndex = undefined;
+					}
+					state.selectedHistoryJobId = history[state.historyIndex]?.job.id;
+					tui.requestRender();
+					return;
+				}
+				if (state.page === "history-detail") {
+					const item = history[state.historyIndex];
+					const count = item?.results.length ?? 0;
+					if (escapePressed || !item) state.page = "history";
+					else if (count > 0 && down) state.historyResultIndex = (state.historyResultIndex + 1) % count;
+					else if (count > 0 && up) state.historyResultIndex = (state.historyResultIndex - 1 + count) % count;
+					else if (count > 0 && enter) {
+						const result = item.results[state.historyResultIndex];
+						if (result?.resultKind === "ignored" || result?.resultKind === "rejected") {
+							state.expandedHistoryResultIndex = state.expandedHistoryResultIndex === state.historyResultIndex
+								? undefined
+								: state.historyResultIndex;
+						} else if (!result?.artifactId || !result.artifactAvailable) {
+							ctx.ui.notify("Artifact 已不存在", "info");
+						} else {
+							const key = result.artifactKind === "candidate"
+								? candidateRowKey({ id: result.artifactId })
+								: result.artifactScope ? `${result.artifactScope}:${result.artifactId}` : undefined;
+							const artifactIndex = key ? rows.findIndex((row) => row.key === key) : -1;
+							if (artifactIndex < 0) ctx.ui.notify("Artifact 已不存在", "info");
+							else {
+								selectedIndex = artifactIndex;
+								state.selectedKey = rows[artifactIndex]!.key;
+								state.detailReturnPage = "history-detail";
+								state.page = result.artifactKind === "candidate" ? "candidate" : "detail";
+							}
+						}
+					}
+					tui.requestRender();
+					return;
+				}
+
+				if (state.page === "chat") {
+					if (escapePressed) state.page = "list";
+					else if (enter && assistant) done({ type: "chatPrompt" });
+					tui.requestRender();
+					return;
+				}
 				if (state.page === "help") {
 					if (escapePressed) state.page = "list";
 					else if (down) helpOffset += 1;
@@ -588,7 +819,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 				if (state.page === "candidate") {
 					const row = rows[selectedIndex];
 					const candidate = row?.kind === "candidate" ? row.candidate : undefined;
-					if (escapePressed || !candidate) state.page = "list";
+					if (escapePressed || !candidate) state.page = state.detailReturnPage ?? "list";
 					else {
 						const actions = ["accept", "edit", "scope", "type", "ignore", "return"] as const;
 						if (down) actionIndex = (actionIndex + 1) % actions.length;
@@ -603,7 +834,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 							else if (selectedAction === "type") done({ type: "changeCandidateType", candidate });
 							else if (selectedAction === "ignore")
 								done({ type: "ignoreCandidate", candidate, fromQueue: false });
-							else state.page = "list";
+							else state.page = state.detailReturnPage ?? "list";
 						}
 					}
 					tui.requestRender();
@@ -612,14 +843,14 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 				if (state.page === "detail") {
 					const row = rows[selectedIndex];
 					const item = row?.kind === "memory" ? row.item : undefined;
-					if (escapePressed || !item) state.page = "list";
+					if (escapePressed || !item) state.page = state.detailReturnPage ?? "list";
 					else {
 						const actions = detailActions(item.memory, showAdvancedDetails);
 						if (down) actionIndex = (actionIndex + 1) % actions.length;
 						else if (up) actionIndex = (actionIndex - 1 + actions.length) % actions.length;
 						else if (enter) {
 							const selectedAction = actions[actionIndex];
-							if (selectedAction === "返回列表") state.page = "list";
+							if (selectedAction === "返回列表") state.page = state.detailReturnPage ?? "list";
 							else if (selectedAction === "编辑内容") done({ type: "edit", memory: item.memory });
 							else if (selectedAction === "固定记忆" || selectedAction === "取消固定")
 								done({ type: "pin", memory: item.memory });
@@ -650,6 +881,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 				else if (up && rows.length > 0) selectedIndex = (selectedIndex - 1 + rows.length) % rows.length;
 				else if (enter && rows[selectedIndex]) {
 					const row = rows[selectedIndex]!;
+					if (row.kind === "memory" || row.kind === "candidate") state.detailReturnPage = "list";
 					state.page =
 						row.kind === "memory"
 							? "detail"
@@ -657,7 +889,15 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 								? "candidate"
 								: row.kind === "recovery"
 									? "recovery"
-									: "diagnostic";
+									: row.kind === "history"
+										? "history"
+										: "diagnostic";
+					if (row.kind === "history") {
+						state.historyIndex = 0;
+						state.selectedHistoryJobId = history[0]?.job.id;
+						state.historyResultIndex = 0;
+						state.expandedHistoryResultIndex = undefined;
+					}
 				} else if (data.toLocaleLowerCase() === "r") {
 					const candidateIndex = rows.findIndex((row) => row.kind === "candidate");
 					if (candidateIndex >= 0) {
@@ -665,7 +905,8 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 						state.selectedKey = rows[candidateIndex]!.key;
 						state.page = "candidate";
 					} else ctx.ui.notify("没有待确认的记忆建议", "info");
-				} else if (data.toLocaleLowerCase() === "t") done({ type: "toggleAuto" });
+				} else if (data.toLocaleLowerCase() === "c") state.page = "chat";
+				else if (data.toLocaleLowerCase() === "t") done({ type: "toggleAuto" });
 				else if (data.toLocaleLowerCase() === "b") state.page = "budget";
 				else if (data.toLocaleLowerCase() === "a") {
 					if (pickerCandidates.length === 0) done({ type: "add" });
@@ -682,6 +923,35 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 
 		if (action.type === "close") return;
 		try {
+			if (action.type === "chatPrompt") {
+				if (!assistant) {
+					ctx.ui.notify("当前没有可用的 Memory Assistant 模型", "warning");
+					continue;
+				}
+				const prompt = await ctx.ui.editor("Memory Assistant · 输入问题");
+				if (!prompt?.trim()) continue;
+				ctx.ui.setWorkingMessage("Memory Assistant 正在处理…");
+				ctx.ui.setWorkingVisible(true);
+				try {
+					const result = await assistant.send(prompt);
+					if (result.status === "change-set") {
+						const committed = await reviewAndCommitMemoryChangeSet({
+							coordinator: options.coordinator,
+							ctx,
+							changeSet: result.changeSet,
+						});
+						assistant.recordChangeSetOutcome(
+							result.changeSet.id,
+							committed?.status ?? "rejected",
+						);
+					}
+				} finally {
+					ctx.ui.setWorkingVisible(false);
+					ctx.ui.setWorkingMessage();
+				}
+				state.page = "chat";
+				continue;
+			}
 			if (action.type === "retryRecovery") {
 				store.retryRecoveryOperation(action.recovery.id);
 				state.page = "list";
@@ -691,7 +961,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 			}
 			if (action.type === "toggleAuto") {
 				store.setAutoExtractEnabled(!autoExtractEnabled);
-				ctx.ui.notify(`Memory 回答摘要已${autoExtractEnabled ? "关闭" : "开启"}`, "info");
+				ctx.ui.notify(`Memory 五回合自动整理已${autoExtractEnabled ? "关闭" : "开启"}`, "info");
 				continue;
 			}
 			if (action.type === "setTokenBudget") {
@@ -701,7 +971,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 				continue;
 			}
 			if (action.type === "add") {
-				const memory = await promptForNewMemory(ctx, store, options.source);
+				const memory = await promptForNewMemory(ctx, options.coordinator, options.source);
 				if (memory) {
 					state.selectedKey = memoryRowKey(memory);
 					state.page = "detail";
@@ -711,34 +981,25 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 			if (action.type === "editCandidate") {
 				const content = await ctx.ui.editor("编辑候选记忆", action.candidate.content);
 				if (content?.trim()) {
-					const candidate = store.updateMemoryCandidate(action.candidate.id, {
-						content,
-						normalizedFingerprint: candidateFingerprint(
-							action.candidate.proposedScope,
-							action.candidate.proposedType,
-							content,
-						),
-					});
+					const operation = action.acceptAfterEdit
+						? { kind: "accept-candidate" as const, candidateId: action.candidate.id, patch: { content } }
+						: { kind: "edit-candidate" as const, candidateId: action.candidate.id, patch: { content } };
+					const result = await reviewAndCommitMemoryOperations({ coordinator: options.coordinator, ctx, operations: [operation] });
 					if (action.acceptAfterEdit) {
-						store.acceptMemoryCandidate(candidate.id);
-						state.reviewSaved += 1;
-						state.reviewIndex += 1;
-						if (state.reviewIndex >= state.reviewQueue.length) finishReviewQueue();
+						if (result?.status === "committed") {
+							state.reviewSaved += 1;
+							state.reviewIndex += 1;
+							if (state.reviewIndex >= state.reviewQueue.length) finishReviewQueue();
+						}
 					}
 				}
 				continue;
 			}
 			if (action.type === "changeCandidateScope") {
 				const scope: MemoryScope = action.candidate.proposedScope === "project" ? "global" : "project";
-				store.updateMemoryCandidate(action.candidate.id, {
-					proposedScope: scope,
-					proposedAction: "create",
-					targetMemoryId: undefined,
-					normalizedFingerprint: candidateFingerprint(
-						scope,
-						action.candidate.proposedType,
-						action.candidate.content,
-					),
+				await reviewAndCommitMemoryOperations({
+					coordinator: options.coordinator, ctx,
+					operations: [{ kind: "edit-candidate", candidateId: action.candidate.id, patch: { proposedScope: scope } }],
 				});
 				continue;
 			}
@@ -746,21 +1007,19 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 				const selected = await ctx.ui.select("修改候选类型", [...MEMORY_TYPES]);
 				const selectedType = MEMORY_TYPES.find((type) => type === selected);
 				if (selectedType && selectedType !== action.candidate.proposedType) {
-					store.updateMemoryCandidate(action.candidate.id, {
-						proposedType: selectedType,
-						normalizedFingerprint: candidateFingerprint(
-							action.candidate.proposedScope,
-							selectedType,
-							action.candidate.content,
-						),
+					await reviewAndCommitMemoryOperations({
+						coordinator: options.coordinator, ctx,
+						operations: [{ kind: "edit-candidate", candidateId: action.candidate.id, patch: { proposedType: selectedType } }],
 					});
 				}
 				continue;
 			}
 			if (action.type === "ignoreCandidate") {
-				const confirmed = await ctx.ui.confirm("删除这条候选？", "候选正文会永久删除，只保留不含内容的审核记录。");
-				if (confirmed) {
-					store.rejectMemoryCandidate(action.candidate.id, "user_rejected");
+				const result = await reviewAndCommitMemoryOperations({
+					coordinator: options.coordinator, ctx,
+					operations: [{ kind: "ignore-candidate", candidateId: action.candidate.id, reason: "user_rejected" }],
+				});
+				if (result?.status === "committed") {
 					state.page = "list";
 					state.selectedKey = selectedKeyAfterRemoval(rows, candidateRowKey(action.candidate));
 				}
@@ -769,15 +1028,15 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 			if (action.type === "acceptCandidate") {
 				let candidate = store.getMemoryCandidate(action.candidate.id);
 				if (!candidate) throw new Error("这条记忆建议已经不存在");
-				if (candidate.proposedScope !== action.scope) {
-					candidate = store.updateMemoryCandidate(candidate.id, {
-						proposedScope: action.scope,
-						proposedAction: "create",
-						targetMemoryId: undefined,
-						normalizedFingerprint: candidateFingerprint(action.scope, candidate.proposedType, candidate.content),
-					});
-				}
-				const memory = store.acceptMemoryCandidate(candidate.id);
+				const result = await reviewAndCommitMemoryOperations({
+					coordinator: options.coordinator, ctx,
+					operations: [{
+						kind: "accept-candidate", candidateId: candidate.id,
+						patch: candidate.proposedScope === action.scope ? undefined : { proposedScope: action.scope },
+					}],
+				});
+				if (result?.status !== "committed") continue;
+				const memory = result.results?.[0] as MemoryRecord;
 				if (action.fromQueue) {
 					state.reviewSaved += 1;
 					state.reviewIndex += 1;
@@ -816,6 +1075,9 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 			}
 			ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
 		}
+	}
+	} finally {
+		assistant?.dispose();
 	}
 }
 

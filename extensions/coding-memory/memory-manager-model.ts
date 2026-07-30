@@ -1,17 +1,21 @@
 import type {
-	ExtractionRun,
 	MemoryCandidate,
 	MemoryRecord,
 	MemoryRecoveryOperation,
 	MemoryScope,
 } from "./memory-store.ts";
 import type { MemoryListItem } from "./scoped-memory-store.ts";
+import type { MemoryAssistantTranscriptEntry } from "./management/memory-assistant.ts";
+import type { WorkflowDiagnostics } from "./workflow/workflow-diagnostics.ts";
+import type { ExtractionHistoryItem } from "./extraction/extraction-history.ts";
+import type { ExtractionJob } from "./storage/extraction-store.ts";
 
 export type MemoryFilter = "all" | "pending" | "project" | "global" | "pinned" | "disabled" | "superseded" | "session";
 
 export type ManagerListRow =
+	| { kind: "history"; key: "workflow:history"; latest: ExtractionHistoryItem }
 	| { kind: "recovery"; key: `recovery:${string}`; recovery: MemoryRecoveryOperation }
-	| { kind: "diagnostic"; key: "capture:latest"; run: ExtractionRun }
+	| { kind: "diagnostic"; key: "workflow:latest"; diagnostics: MemoryWorkflowDiagnostics }
 	| { kind: "candidate"; key: `candidate:${string}`; candidate: MemoryCandidate }
 	| { kind: "memory"; key: `${MemoryScope}:${string}`; item: MemoryListItem };
 
@@ -44,14 +48,10 @@ export function replacementMemoryOptions(
 		.filter((memory) => memory.status === "active" && !(memory.scope === source.scope && memory.id === source.id));
 }
 
-export function isActionableRun(run?: ExtractionRun): run is ExtractionRun {
-	return Boolean(
-		run &&
-			(run.status === "failed" ||
-				run.captureStatus === "missing" ||
-				run.captureStatus === "invalid" ||
-				run.captureStatus === "truncated"),
-	);
+export type MemoryWorkflowDiagnostics = WorkflowDiagnostics;
+
+export function isActionableWorkflow(diagnostics?: MemoryWorkflowDiagnostics): diagnostics is MemoryWorkflowDiagnostics {
+	return (diagnostics?.actionableReasons?.length ?? 0) > 0 || diagnostics?.latestJob?.status === "failed";
 }
 
 function candidateMatches(candidate: MemoryCandidate, query: string): boolean {
@@ -63,7 +63,8 @@ export interface BuildManagerRowsInput {
 	items: MemoryListItem[];
 	candidates: MemoryCandidate[];
 	recoveries?: MemoryRecoveryOperation[];
-	latestRun?: ExtractionRun;
+	diagnostics?: MemoryWorkflowDiagnostics;
+	history?: readonly ExtractionHistoryItem[];
 	filter: MemoryFilter;
 	query: string;
 	ftsMemoryKeys?: ReadonlySet<string>;
@@ -108,9 +109,12 @@ export function buildManagerRows(input: BuildManagerRowsInput): ManagerListRow[]
 				recovery,
 			})),
 		);
+		const latest = input.history?.[0];
+		if (latest) rows.push({ kind: "history", key: "workflow:history", latest });
 	}
-	if (isActionableRun(input.latestRun) && input.filter === "all" && !query) {
-		rows.push({ kind: "diagnostic", key: "capture:latest", run: input.latestRun });
+	const historyCoversDiagnostic = input.history?.[0]?.job.id === input.diagnostics?.latestJob?.id;
+	if (isActionableWorkflow(input.diagnostics) && !historyCoversDiagnostic && input.filter === "all" && !query) {
+		rows.push({ kind: "diagnostic", key: "workflow:latest", diagnostics: input.diagnostics });
 	}
 	rows.push(
 		...candidates.map((candidate) => ({ kind: "candidate" as const, key: candidateRowKey(candidate), candidate })),
@@ -131,27 +135,26 @@ export function selectedKeyAfterRemoval(rowsBefore: ManagerListRow[], removedKey
 	return rowsBefore[index + 1]?.key ?? rowsBefore[index - 1]?.key;
 }
 
-export function extractionRunLabel(run: ExtractionRun): string {
-	if (run.generationMode === "inline") {
-		if (run.captureStatus === "missing" || run.captureStatus === "invalid" || run.captureStatus === "truncated") {
-			if (run.status === "completed") return `回答摘要缺失 · 已自动补提炼 ${run.candidateCount} 条`;
-			if (run.status === "failed") return "自动补提炼失败 · 按 Enter 查看";
-			return "摘要未生成 · 正在自动补提炼";
-		}
-		if (run.status === "completed") return `已完成 · 生成 ${run.candidateCount} 条建议`;
-	}
-	if (run.status === "completed") return `已完成 · 生成 ${run.candidateCount} 条候选`;
-	if (run.status === "gated") return "旧版本记录 · 曾被价值门控跳过";
-	if (run.status === "skipped") return "已跳过 · 当前条件不允许提炼";
-	if (run.status === "running") return "提炼中";
-	if (run.status === "failed") return "提炼失败 · 按 Enter 查看原因";
-	return "已取消";
+export function extractionJobLabel(job: ExtractionJob): string {
+	if (job.status === "committed") return job.pipelineVersion === "memory-skip-v1" ? "已确认 Skip" : "整理已提交";
+	if (job.status === "generated") return "等待原子提交";
+	if (job.status === "running") return "整理中";
+	if (job.status === "failed") return "整理失败 · 按 Enter 查看原因";
+	return "等待整理";
 }
 
 export function managerFooter(width: number): string[] {
 	if (width >= 96) {
-		return ["↑↓ 选择 · Enter 查看 · A 最近回答 · / 搜索 · F 筛选 · T 摘要 · B 预算 · ? 帮助 · Esc 关闭"];
+		return ["↑↓ 选择 · Enter 查看 · C 对话 · A 添加/审核 · / 搜索 · F 筛选 · T 自动整理 · B 预算 · ? 帮助 · Esc 关闭"];
 	}
-	if (width >= 64) return ["↑↓/Enter 导航 · A 最近回答 · F 筛选", "T 摘要 · B 预算 · ? 帮助 · Esc 关闭"];
-	return ["↑↓ 选择 · Enter 打开 · Esc 返回", "B 预算 · ? 使用帮助"];
+	if (width >= 64) return ["↑↓/Enter 导航 · C 对话 · A 添加/审核 · F 筛选", "T 自动整理 · B 预算 · ? 帮助 · Esc 关闭"];
+	return ["↑↓ 选择 · Enter 打开 · C 对话", "Esc 返回 · B 预算 · ? 帮助"];
+}
+
+export function visibleMemoryAssistantTranscript(
+	entries: readonly MemoryAssistantTranscriptEntry[],
+	limit = 12,
+): readonly MemoryAssistantTranscriptEntry[] {
+	if (!Number.isInteger(limit) || limit <= 0) throw new TypeError("Transcript limit must be a positive integer");
+	return entries.slice(-limit);
 }
