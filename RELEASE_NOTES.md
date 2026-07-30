@@ -1,0 +1,45 @@
+# Release Notes
+
+## Unreleased — Memory Management System
+
+This release replaces per-answer suggestion capture with an evidence-backed, recoverable Memory Management System. It is prepared for release but this document does not claim that a Git tag, package upload, push, or public release has occurred.
+
+### User-visible changes
+
+- Automatic Extraction batches five complete real user turns instead of inspecting every assistant answer.
+- Extraction has exactly three triggers: the five-turn periodic boundary, a prerequisite barrier for a requested Capsule, and a user-selected `/memory extract` range.
+- A monotonic per-Session-branch Cursor explains the consecutive processed prefix. A manual range cannot jump a gap without first organizing it, explicitly confirming a content-free Skip, or cancelling.
+- Low-risk, well-supported project constraints, decisions, workflows, and failures may become Active automatically. Global, conflicting, ambiguous, low-confidence, superseding, and all manually extracted changes remain Candidates for review.
+- Reinforcement adds immutable Evidence Occurrences instead of rewriting Memory content. Candidates never participate in Retrieval.
+- `/memory` includes isolated Memory Assistant chat. Mutations use typed operations, immutable ChangeSet previews, normal/strong confirmation, stale-state detection, atomic same-store commits, and recoverable cross-store operations.
+- Normal Capsules reversibly replace only a safe consecutive raw range in transient model context. Deactivating a Capsule restores the original Entries on the next request.
+- Emergency Capsules require one-time interactive authorization, remain visibly `memory-pending`, and never advance the Extraction Cursor.
+- Retry, whole-turn split, process-interruption recovery, bounded shutdown, unified diagnostics, and SQLite fault rollback are now part of the supported workflow.
+
+### Removed behavior
+
+- The answer Sidecar, hidden suffix parsing, finalized-message replacement, and per-answer fallback path are removed.
+- Ordinary assistant text, including text that resembles an old protocol tag, is never parsed as Memory instructions.
+- Historical `memory_extraction_runs` data remains readable only for v1–v6 migration/audit. Current production paths do not write it.
+
+### Storage and compatibility
+
+- Existing schema v1–v6 databases migrate forward through schema v10 without inventing Cursor, Job, ChangeSet, Evidence, or Capsule lineage.
+- Current Extraction uses typed Job/Attempt/Operation/Progress records. Management-created Candidates use cursor-neutral `manual-review` Jobs without fake LLM Attempts.
+- Project data remains at `<project>/.pi/memory/memory.sqlite3`; global data remains under the configured Pi agent directory at `memory/memory.sqlite3`.
+- Stop Pi before a filesystem backup or restore. Copy `memory.sqlite3` together with any matching `memory.sqlite3-wal` and `memory.sqlite3-shm` files.
+
+### Developer-facing removals
+
+The old `startExtractionRun`, `restartExtractionRun`, `finishExtractionRun`, legacy run Candidate insertion, Scoped Store wrappers, and public generation/capture metadata are removed. Migration/audit callers may use the deprecated read-only legacy run accessors; new integrations must use typed Extraction Jobs and Operations.
+
+### Privacy and non-goals
+
+- Raw Pi Session Entries remain the source of truth and are never rewritten or deleted by the extension. Capsule text is not Extraction input.
+- Raw Memory LLM responses and raw Memory Assistant chat are not persisted. Typed results and bounded audit records are persisted.
+- Secret detection is defense in depth, not a guarantee. Do not place credentials in Sessions or Memory.
+- This release does not add embeddings, a vector database, remote/cross-device sync, built-in encryption, automatic backup, or permanent Emergency authorization.
+
+### Verification
+
+The reproducible final acceptance record is [`docs/releases/2026-07-30-memory-management-system-acceptance.md`](docs/releases/2026-07-30-memory-management-system-acceptance.md).

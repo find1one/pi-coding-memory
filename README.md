@@ -59,6 +59,8 @@ npm test
 
 The `-e` command is only for development. Public users should install a tagged package as described above.
 
+Release behavior changes and reproducible acceptance evidence are recorded in [RELEASE_NOTES.md](RELEASE_NOTES.md).
+
 ## License and attribution
 
 This Package is derived from the Pi extension example implementation and is distributed under the [MIT License](LICENSE). Pi is available at [earendil-works/pi](https://github.com/earendil-works/pi).
