@@ -7,10 +7,13 @@ import type {
 import type { MemoryListItem } from "./scoped-memory-store.ts";
 import type { MemoryAssistantTranscriptEntry } from "./management/memory-assistant.ts";
 import type { WorkflowDiagnostics } from "./workflow/workflow-diagnostics.ts";
+import type { ExtractionHistoryItem } from "./extraction/extraction-history.ts";
+import type { ExtractionJob } from "./storage/extraction-store.ts";
 
 export type MemoryFilter = "all" | "pending" | "project" | "global" | "pinned" | "disabled" | "superseded" | "session";
 
 export type ManagerListRow =
+	| { kind: "history"; key: "workflow:history"; latest: ExtractionHistoryItem }
 	| { kind: "recovery"; key: `recovery:${string}`; recovery: MemoryRecoveryOperation }
 	| { kind: "diagnostic"; key: "workflow:latest"; diagnostics: MemoryWorkflowDiagnostics }
 	| { kind: "candidate"; key: `candidate:${string}`; candidate: MemoryCandidate }
@@ -61,6 +64,7 @@ export interface BuildManagerRowsInput {
 	candidates: MemoryCandidate[];
 	recoveries?: MemoryRecoveryOperation[];
 	diagnostics?: MemoryWorkflowDiagnostics;
+	history?: readonly ExtractionHistoryItem[];
 	filter: MemoryFilter;
 	query: string;
 	ftsMemoryKeys?: ReadonlySet<string>;
@@ -105,8 +109,11 @@ export function buildManagerRows(input: BuildManagerRowsInput): ManagerListRow[]
 				recovery,
 			})),
 		);
+		const latest = input.history?.[0];
+		if (latest) rows.push({ kind: "history", key: "workflow:history", latest });
 	}
-	if (isActionableWorkflow(input.diagnostics) && input.filter === "all" && !query) {
+	const historyCoversDiagnostic = input.history?.[0]?.job.id === input.diagnostics?.latestJob?.id;
+	if (isActionableWorkflow(input.diagnostics) && !historyCoversDiagnostic && input.filter === "all" && !query) {
 		rows.push({ kind: "diagnostic", key: "workflow:latest", diagnostics: input.diagnostics });
 	}
 	rows.push(

@@ -9,6 +9,10 @@ import type {
 import { MEMORY_TOKEN_BUDGET_OPTIONS, type MemoryTokenBudget } from "./retrieval.ts";
 import type { SessionCapsule } from "./storage/capsule-store.ts";
 import type { EmergencyAuthorizationRequest } from "./capsule/capsule-runner.ts";
+import type {
+	ExtractionHistoryItem,
+	ExtractionHistoryResult,
+} from "./extraction/extraction-history.ts";
 
 export function escapeMemoryMarkdown(value: string): string {
 	return value.replaceAll("\\", "\\\\").replace(/([`*_{}[\]()#+.!|>-])/g, "\\$1");
@@ -42,6 +46,37 @@ function memoryLine(row: Extract<ManagerListRow, { kind: "memory" }>): string {
 	return `${icon} ${escapeMemoryMarkdown(memorySummary(memory.content))}`;
 }
 
+function extractionModeLabel(item: ExtractionHistoryItem): string {
+	if (item.outcome === "skip") return "Skip";
+	return item.job.mode === "manual-review" ? "手动" : "自动";
+}
+
+function extractionOutcomeLabel(item: ExtractionHistoryItem): string {
+	if (item.outcome === "in-progress") return "整理中";
+	if (item.outcome === "failed") return `整理失败${item.job.errorCategory ? ` · ${item.job.errorCategory}` : ""}`;
+	if (item.outcome === "skip") return "已确认跳过";
+	if (item.outcome === "empty") return "空结果 · 0 项";
+	const values = [
+		["Active", item.counts.active],
+		["Candidate", item.counts.candidate],
+		["Evidence", item.counts.evidence],
+		["Ignored", item.counts.ignored],
+		["Rejected", item.counts.rejected],
+	] as const;
+	return values.filter(([, count]) => count > 0).map(([label, count]) => `${label} ${count}`).join(" · ");
+}
+
+function extractionIcon(item: ExtractionHistoryItem): string {
+	if (item.outcome === "in-progress") return "…";
+	if (item.outcome === "failed") return "⚠";
+	if (item.outcome === "skip") return "↷";
+	return "✓";
+}
+
+function extractionHistoryLine(item: ExtractionHistoryItem): string {
+	return `${extractionIcon(item)} ${extractionModeLabel(item)} · ${item.job.startSequence} → ${item.job.endSequence} · ${extractionOutcomeLabel(item)}`;
+}
+
 export interface ManagerListMarkdownInput {
 	rows: ManagerListRow[];
 	selectedIndex: number;
@@ -71,7 +106,9 @@ export function managerListMarkdown(input: ManagerListMarkdownInput): string {
 			`**Active：** ${activeCount} · **Candidate：** ${candidateCount}`,
 			"",
 		);
-		if (latestJob && latestJob.status !== "failed") lines.push(`_最近处理：${escapeMemoryMarkdown(extractionJobLabel(latestJob))}_`, "");
+		if (latestJob && latestJob.status !== "failed" && !input.rows.some((row) => row.kind === "history")) {
+			lines.push(`_最近处理：${escapeMemoryMarkdown(extractionJobLabel(latestJob))}_`, "");
+		}
 	}
 	if (input.query) lines.push(`**搜索：** ${escapeMemoryMarkdown(input.query)}`, "");
 	if (input.filter !== "all") {
@@ -93,6 +130,7 @@ export function managerListMarkdown(input: ManagerListMarkdownInput): string {
 	const visible = input.rows.slice(visibleStart, visibleStart + 12);
 	const groups: Array<{ title: string; rows: ManagerListRow[] }> = [
 		{ title: "恢复", rows: visible.filter((row) => row.kind === "recovery") },
+		{ title: "最近整理", rows: visible.filter((row) => row.kind === "history") },
 		{ title: "诊断", rows: visible.filter((row) => row.kind === "diagnostic") },
 		{ title: `待确认 Candidate · ${input.pendingCount}`, rows: visible.filter((row) => row.kind === "candidate") },
 		{
@@ -112,6 +150,8 @@ export function managerListMarkdown(input: ManagerListMarkdownInput): string {
 			const label =
 				row.kind === "recovery"
 					? `⚠ 跨库操作待恢复 · ${row.recovery.operationType === "move_memory" ? "移动记忆" : "保存全局候选"}`
+					: row.kind === "history"
+						? extractionHistoryLine(row.latest)
 					: row.kind === "diagnostic"
 						? `⚠ ${extractionJobLabel(row.diagnostics.latestJob!)}`
 						: row.kind === "candidate"
@@ -123,6 +163,83 @@ export function managerListMarkdown(input: ManagerListMarkdownInput): string {
 	}
 	if (input.rows.length > visible.length) {
 		lines.push(`_显示 ${visibleStart + 1}–${visibleStart + visible.length} / ${input.rows.length}_`);
+	}
+	return lines.join("\n");
+}
+
+export function extractionHistoryListMarkdown(
+	items: readonly ExtractionHistoryItem[],
+	selectedIndex: number,
+): string {
+	const visible = items.slice(0, 20);
+	const lines = ["# 整理历史 · 最近 20 次", ""];
+	if (visible.length === 0) return [...lines, "还没有可显示的 Session Extraction Job。"].join("\n");
+	for (const [index, item] of visible.entries()) {
+		const label = escapeMemoryMarkdown(extractionHistoryLine(item));
+		lines.push(index === selectedIndex ? `> **${label}**` : `- ${label}`);
+		lines.push(`  ${escapeMemoryMarkdown(new Date(item.job.updatedAt).toLocaleString())}`);
+	}
+	return lines.join("\n");
+}
+
+function extractionResultLabel(result: ExtractionHistoryResult): string {
+	return result.resultKind === "active" ? "Active" :
+		result.resultKind === "candidate" ? "Candidate" :
+		result.resultKind === "evidence" ? "Evidence" :
+		result.resultKind === "ignored" ? "Ignored" : "Rejected";
+}
+
+function extractionStatusLabel(item: ExtractionHistoryItem): string {
+	if (item.outcome === "in-progress") return item.job.status === "generated" ? "等待原子提交" : item.job.status === "running" ? "整理中" : "等待整理";
+	if (item.outcome === "failed") return "失败";
+	if (item.outcome === "skip") return "已确认 Skip";
+	return "已提交";
+}
+
+export function extractionHistoryDetailMarkdown(
+	item: ExtractionHistoryItem | undefined,
+	selectedResultIndex: number,
+	expandedResultIndex?: number,
+): string {
+	if (!item) return "# 整理详情\n\n这条 Extraction Job 已不存在。按 `Esc` 返回。";
+	const lines = [
+		"# 整理详情", "",
+		`- **状态：** ${escapeMemoryMarkdown(extractionStatusLabel(item))}`,
+		`- **模式：** ${item.job.mode === "manual-review" ? "手动审核" : "自动"}`,
+		`- **范围：** sequence ${item.job.startSequence} → ${item.job.endSequence}`,
+		`- **时间：** ${escapeMemoryMarkdown(new Date(item.job.updatedAt).toLocaleString())}`,
+		"",
+		"## Attempt", "",
+	];
+	if (item.attempts.length === 0) lines.push("没有 LLM Attempt。", "");
+	for (const current of item.attempts) {
+		const error = current.errorMessage ? ` · ${escapeMemoryMarkdown(current.errorMessage)}` : "";
+		lines.push(`- Attempt ${current.attemptNumber} · ${escapeMemoryMarkdown(current.status)}${error}`);
+	}
+	lines.push(
+		"", "## 结果", "",
+		`Active ${item.counts.active} · Candidate ${item.counts.candidate} · Evidence ${item.counts.evidence}`,
+		`Ignored ${item.counts.ignored} · Rejected ${item.counts.rejected}`,
+		"",
+	);
+	if (item.outcome === "in-progress") lines.push("整理仍在进行；尚未提交的 proposal 不会显示。");
+	else if (item.outcome === "failed") {
+		lines.push(`> ${escapeMemoryMarkdown(item.job.errorMessage ?? item.job.errorCategory ?? "Extraction 失败")}`);
+	} else if (item.outcome === "skip") lines.push("该范围已由用户确认跳过，未保存 Session 正文。");
+	else if (item.outcome === "empty") lines.push("Memory LLM 未提出适合长期保存的内容。");
+	for (const [index, result] of item.results.entries()) {
+		const scope = result.artifactScope ? ` · ${result.artifactScope}` : "";
+		const label = `${extractionResultLabel(result)}${scope}`;
+		lines.push(index === selectedResultIndex ? `> **${escapeMemoryMarkdown(label)}**` : `- ${escapeMemoryMarkdown(label)}`);
+		lines.push(`  ${escapeMemoryMarkdown(result.preview)}`);
+		if (result.artifactId && !result.artifactAvailable) lines.push("  _Artifact 已不存在_");
+		if (result.resultKind === "ignored" || result.resultKind === "rejected") {
+			lines.push("  _未通过本地 Policy 或 typed-operation 校验_");
+			if (expandedResultIndex === index) {
+				lines.push(`  - Operation: \`${escapeMemoryMarkdown(result.operationType)}\` · index ${result.proposalIndex}`);
+				lines.push(`  - Evidence Entry IDs: ${result.evidenceEntryIds.length > 0 ? result.evidenceEntryIds.map((id) => `\`${escapeMemoryMarkdown(id)}\``).join(", ") : "无"}`);
+			}
+		}
 	}
 	return lines.join("\n");
 }

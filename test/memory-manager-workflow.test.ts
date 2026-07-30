@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtractionProgress } from "../extensions/coding-memory/domain/extraction-progress.ts";
 import type { ExtractionAttempt, ExtractionJob } from "../extensions/coding-memory/storage/extraction-store.ts";
+import {
+	buildExtractionHistoryItem,
+	type ExtractionHistoryItem,
+} from "../extensions/coding-memory/extraction/extraction-history.ts";
 import type { SessionCapsule } from "../extensions/coding-memory/storage/capsule-store.ts";
 import { buildManagerRows, managerFooter, type MemoryWorkflowDiagnostics, visibleMemoryAssistantTranscript } from "../extensions/coding-memory/memory-manager-model.ts";
 import {
@@ -9,6 +13,8 @@ import {
 	capsuleListMarkdown,
 	capsuleRawRecoveryPreview,
 	extractionDiagnosticMarkdown,
+	extractionHistoryDetailMarkdown,
+	extractionHistoryListMarkdown,
 	managerListMarkdown,
 	memoryAssistantMarkdown,
 } from "../extensions/coding-memory/memory-manager-markdown.ts";
@@ -34,10 +40,88 @@ const diagnostics: MemoryWorkflowDiagnostics = {
 	progress, latestJob: job, latestAttempts: [attempt], activeCount: 4, candidateCount: 2,
 };
 
+function historyItem(overrides: Partial<ExtractionJob> = {}): ExtractionHistoryItem {
+	const currentJob: ExtractionJob = {
+		...job,
+		status: "committed",
+		mode: "manual-review",
+		errorCategory: undefined,
+		errorMessage: undefined,
+		normalizedProposals: [{
+			action: "create", type: "workflow", scope: "project", content: "Run npm test before release",
+			evidenceEntryIds: ["e1"], confidence: 0.9, rationale: "durable workflow",
+		}],
+		committedAt: "2026-07-29T00:01:00.000Z",
+		...overrides,
+	};
+	return buildExtractionHistoryItem({
+		job: currentJob,
+		attempts: currentJob.status === "failed" ? [attempt] : [{ ...attempt, status: "llm-succeeded", errorCategory: undefined, errorMessage: undefined }],
+		operations: currentJob.status === "committed" && currentJob.pipelineVersion !== "memory-skip-v1"
+			? [{
+				operationId: `operation-${currentJob.id}`, proposalIndex: 0, proposalFingerprint: "proposal",
+				operationType: "create", resultKind: "active", artifactId: "memory-1", evidenceEntryIds: ["e1"],
+			}]
+			: currentJob.pipelineVersion === "memory-skip-v1"
+				? [{
+					operationId: `operation-${currentJob.id}`, proposalIndex: 0, proposalFingerprint: "skip",
+					operationType: "ignore", resultKind: "ignored", evidenceEntryIds: [],
+				}]
+				: [],
+		resolveArtifact: (operation) => operation.artifactId ? { kind: "memory", scope: "project", available: true } : undefined,
+	});
+}
+
 test("workflow diagnostics create an actionable manager row for a failed Job", () => {
 	const rows = buildManagerRows({ items: [], candidates: [], diagnostics, filter: "all", query: "" });
 	assert.equal(rows[0]?.kind, "diagnostic");
 	assert.equal(rows[0]?.key, "workflow:latest");
+});
+
+test("history replaces duplicate workflow diagnostics and appears as a selectable home row", () => {
+	const latest = historyItem({ status: "failed", normalizedProposals: undefined });
+	const rows = buildManagerRows({ items: [], candidates: [], diagnostics, history: [latest], filter: "all", query: "" });
+	assert.equal(rows[0]?.kind, "history");
+	assert.equal(rows[0]?.key, "workflow:history");
+	assert.equal(rows.some((row) => row.kind === "diagnostic"), false);
+	const markdown = managerListMarkdown({
+		rows, selectedIndex: 0, projectCount: 0, globalCount: 0, pendingCount: 0,
+		autoExtractionEnabled: true, tokenBudget: 2000, diagnostics, filter: "all", query: "", totalItemCount: 0,
+	});
+	assert.match(markdown, /最近整理/u);
+	assert.match(markdown, /整理失败/u);
+});
+
+test("history list is bounded to twenty and detail explains artifacts, empty results, retries, and Skip", () => {
+	const items = Array.from({ length: 21 }, (_value, index) => historyItem({
+		id: `job-${index + 1}`, startSequence: index * 2, endSequence: index * 2 + 1,
+	}));
+	const list = extractionHistoryListMarkdown(items, 0);
+	assert.match(list, /整理历史 · 最近 20 次/u);
+	assert.match(list, /0 → 1/u);
+	assert.doesNotMatch(list, /40 → 41/u);
+	const detail = extractionHistoryDetailMarkdown(items[0]!, 0);
+	assert.match(detail, /整理详情/u);
+	assert.match(detail, /Active 1 · Candidate 0 · Evidence 0/u);
+	assert.match(detail, /Run npm test before release/u);
+	assert.match(detail, /Attempt 1.*llm\\-succeeded/u);
+
+	const empty = buildExtractionHistoryItem({
+		job: { ...job, status: "committed", normalizedProposals: [], committedAt: job.updatedAt },
+		attempts: [{ ...attempt, status: "llm-succeeded", errorCategory: undefined, errorMessage: undefined }],
+		operations: [], resolveArtifact: () => undefined,
+	});
+	assert.match(extractionHistoryDetailMarkdown(empty, 0), /Memory LLM 未提出适合长期保存的内容/u);
+	const retried = buildExtractionHistoryItem({
+		job: { ...job, status: "committed", normalizedProposals: [], committedAt: job.updatedAt },
+		attempts: [attempt, { ...attempt, id: "att-2", attemptNumber: 2, status: "llm-succeeded", errorCategory: undefined, errorMessage: undefined }],
+		operations: [], resolveArtifact: () => undefined,
+	});
+	const retryDetail = extractionHistoryDetailMarkdown(retried, 0);
+	assert.match(retryDetail, /Attempt 1.*failed/u);
+	assert.match(retryDetail, /Attempt 2.*llm\\-succeeded/u);
+	const skipped = historyItem({ pipelineVersion: "memory-skip-v1", normalizedProposals: [] });
+	assert.match(extractionHistoryListMarkdown([skipped], 0), /已确认跳过/u);
 });
 
 test("manager markdown reports Progress, Job, Attempt, Active, and Candidate state", () => {
