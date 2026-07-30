@@ -4,7 +4,7 @@ Durable, reviewable project and global memory for [Pi](https://github.com/earend
 
 ## Status and requirements
 
-Version `v0.1.0` is available as a tagged GitHub release.
+Version `v0.1.0` is available as a remote Git tag and can be installed directly with Pi.
 
 You need:
 
