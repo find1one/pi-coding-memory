@@ -54,6 +54,7 @@ export interface ExtractionRecoveryResult {
 	readonly status: "committed" | "partial" | "failed" | "cancelled";
 	readonly code?: "partial-extraction" | "extraction-failed" | "cancelled";
 	readonly committedRanges: readonly TaskRangeRef[];
+	readonly committedJobIds: readonly string[];
 	readonly failedRange?: TaskRangeRef;
 	readonly operationCount: number;
 }
@@ -330,10 +331,13 @@ export class ExtractionRunner {
 		});
 	}
 
-	private frozenRecovery(result: ExtractionRecoveryResult): ExtractionRecoveryResult {
+	private frozenRecovery(
+		result: Omit<ExtractionRecoveryResult, "committedJobIds"> & { readonly committedJobIds?: readonly string[] },
+	): ExtractionRecoveryResult {
 		return Object.freeze({
 			...result,
 			committedRanges: Object.freeze(result.committedRanges.map((range) => Object.freeze({ ...range }))),
+			committedJobIds: Object.freeze([...new Set(result.committedJobIds ?? [])]),
 			...(result.failedRange ? { failedRange: Object.freeze({ ...result.failedRange }) } : {}),
 		});
 	}
@@ -360,7 +364,10 @@ export class ExtractionRunner {
 			});
 		}
 		if (result.status === "committed") {
-			return this.frozenRecovery({ taskId: task.id, status: "committed", committedRanges: [task.range], operationCount: result.operationCount });
+			return this.frozenRecovery({
+				taskId: task.id, status: "committed", committedRanges: [task.range],
+				committedJobIds: [result.jobId], operationCount: result.operationCount,
+			});
 		}
 		if (result.status === "cancelled" || signal.aborted) {
 			return this.frozenRecovery({ taskId: task.id, status: "cancelled", code: "cancelled", committedRanges: [], failedRange: task.range, operationCount: 0 });
@@ -375,7 +382,10 @@ export class ExtractionRunner {
 				return this.frozenRecovery({ taskId: task.id, status: signal.aborted ? "cancelled" : "failed", code: signal.aborted ? "cancelled" : "extraction-failed", committedRanges: [], failedRange: task.range, operationCount: 0 });
 			}
 			if (result.status === "committed") {
-				return this.frozenRecovery({ taskId: task.id, status: "committed", committedRanges: [task.range], operationCount: result.operationCount });
+				return this.frozenRecovery({
+					taskId: task.id, status: "committed", committedRanges: [task.range],
+					committedJobIds: [result.jobId], operationCount: result.operationCount,
+				});
 			}
 			if (result.status === "cancelled" || signal.aborted) {
 				return this.frozenRecovery({ taskId: task.id, status: "cancelled", code: "cancelled", committedRanges: [], failedRange: task.range, operationCount: 0 });
@@ -398,14 +408,15 @@ export class ExtractionRunner {
 			this.taskForTurns(task, range.turns.slice(midpoint)), signal, candidateOnlyEntryIds, commitControl,
 		);
 		const committedRanges = [...left.committedRanges, ...right.committedRanges];
+		const committedJobIds = [...left.committedJobIds, ...right.committedJobIds];
 		const operationCount = left.operationCount + right.operationCount;
 		if (right.status === "committed") {
-			return this.frozenRecovery({ taskId: task.id, status: "committed", committedRanges, operationCount });
+			return this.frozenRecovery({ taskId: task.id, status: "committed", committedRanges, committedJobIds, operationCount });
 		}
 		if (right.status === "cancelled") {
-			return this.frozenRecovery({ taskId: task.id, status: "cancelled", code: "cancelled", committedRanges, failedRange: right.failedRange, operationCount });
+			return this.frozenRecovery({ taskId: task.id, status: "cancelled", code: "cancelled", committedRanges, committedJobIds, failedRange: right.failedRange, operationCount });
 		}
-		return this.frozenRecovery({ taskId: task.id, status: "partial", code: "partial-extraction", committedRanges, failedRange: right.failedRange, operationCount });
+		return this.frozenRecovery({ taskId: task.id, status: "partial", code: "partial-extraction", committedRanges, committedJobIds, failedRange: right.failedRange, operationCount });
 	}
 
 	async runScheduled(task: ExtractionTask, control: SchedulerTaskControl): Promise<ScheduledTaskResult> {
@@ -418,10 +429,12 @@ export class ExtractionRunner {
 			)).map((entry) => entry.entryId));
 		};
 		const result = await this.runWithRecovery(task, control.signal, selectedEvidence, control);
-		return {
+		return Object.freeze({
 			taskId: task.id,
 			status: result.status === "committed" || result.status === "partial" ? "completed" : result.status,
 			...(result.code ? { code: result.code } : {}),
-		};
+			committedJobIds: result.committedJobIds,
+			operationCount: result.operationCount,
+		});
 	}
 }

@@ -70,6 +70,8 @@ export interface ScheduledTaskResult {
 	readonly taskId: string;
 	readonly status: "completed" | "failed" | "cancelled";
 	readonly code?: string;
+	readonly committedJobIds?: readonly string[];
+	readonly operationCount?: number;
 }
 
 export interface SchedulerTaskControl {

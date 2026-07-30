@@ -74,6 +74,8 @@ test("transient failure retries once on the same Job and then commits", async (t
 	assert.equal(calls, 2);
 	const jobs = f.project.listRecentExtractionJobs();
 	assert.equal(jobs.length, 1);
+	assert.deepEqual(result.committedJobIds, [jobs[0]!.id]);
+	assert.equal(Object.isFrozen(result.committedJobIds), true);
 	assert.equal(jobs[0].status, "committed");
 	assert.deepEqual(f.project.listExtractionAttempts(jobs[0].id).map((attempt) => attempt.status), ["failed", "llm-succeeded"]);
 	assert.equal(f.project.getExtractionProgress("s1", "main")?.processedThroughSequence, 7);
@@ -108,6 +110,10 @@ test("a four-turn batch failing twice splits into two committed whole-turn child
 	assert.equal(result.status, "committed");
 	assert.deepEqual(observed, ["u1-a4", "u1-a4", "u1-a2", "u3-a4"]);
 	assert.deepEqual(result.committedRanges.map((range) => [range.startEntryId, range.endEntryId]), [["u1", "a2"], ["u3", "a4"]]);
+	assert.deepEqual(result.committedJobIds, f.project.listRecentExtractionJobs()
+		.filter((job) => job.status === "committed")
+		.sort((left, right) => left.startSequence - right.startSequence)
+		.map((job) => job.id));
 	assert.equal(f.project.getExtractionProgress("s1", "main")?.processedThroughEntryId, "a4");
 	assert.deepEqual(f.project.listRecentExtractionJobs().map((job) => job.status).sort(), ["committed", "committed", "failed"]);
 });
@@ -138,6 +144,9 @@ test("successful left prefix remains committed when the suffix recursively fails
 	assert.equal(result.status, "partial");
 	assert.equal(result.code, "partial-extraction");
 	assert.deepEqual(result.committedRanges.map((range) => [range.startEntryId, range.endEntryId]), [["u1", "a2"]]);
+	assert.deepEqual(result.committedJobIds, f.project.listRecentExtractionJobs()
+		.filter((job) => job.status === "committed")
+		.map((job) => job.id));
 	assert.deepEqual([result.failedRange?.startEntryId, result.failedRange?.endEntryId], ["u3", "a3"]);
 	assert.equal(f.project.getExtractionProgress("s1", "main")?.processedThroughEntryId, "a2");
 	assert.equal(observed.includes("u4-a4"), false);
@@ -156,9 +165,13 @@ test("scheduled partial recovery settles its Capsule barrier with an explicit co
 		enterCommitGate: () => { commitDepth += 1; },
 		leaveCommitGate: () => { commitDepth -= 1; },
 	};
-	assert.deepEqual(await f.runner.runScheduled(task(), control), {
+	const scheduled = await f.runner.runScheduled(task(), control);
+	const committedIds = f.project.listRecentExtractionJobs().filter((job) => job.status === "committed").map((job) => job.id);
+	assert.deepEqual(scheduled, {
 		taskId: "root", status: "completed", code: "partial-extraction",
+		committedJobIds: committedIds, operationCount: 0,
 	});
+	assert.equal(Object.isFrozen(scheduled.committedJobIds), true);
 	assert.equal(commitDepth, 0);
 	assert.equal(f.project.getExtractionProgress("s1", "main")?.processedThroughEntryId, "a2");
 });
@@ -173,6 +186,7 @@ test("commit faults are terminal for recovery and do not call the LLM again", as
 	f.project.commitExtractionResult = original;
 	assert.equal(result.status, "failed");
 	assert.equal(result.code, "extraction-failed");
+	assert.deepEqual(result.committedJobIds, []);
 	assert.equal(calls, 1);
 	assert.equal(f.project.getExtractionProgress("s1", "main"), undefined);
 });
