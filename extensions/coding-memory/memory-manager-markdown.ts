@@ -89,6 +89,7 @@ export interface ManagerListMarkdownInput {
 	filter: MemoryFilter;
 	query: string;
 	globalError?: string;
+	historyError?: string;
 	recoveryCount?: number;
 	totalItemCount: number;
 }
@@ -115,6 +116,7 @@ export function managerListMarkdown(input: ManagerListMarkdownInput): string {
 		lines.push(`**筛选：** ${MEMORY_FILTERS.find((item) => item.value === input.filter)?.label ?? input.filter}`, "");
 	}
 	if (input.globalError) lines.push(`> ⚠ 全局记忆不可用：${escapeMemoryMarkdown(input.globalError)}`, "");
+	if (input.historyError) lines.push(`> ⚠ 整理历史暂不可用：${escapeMemoryMarkdown(input.historyError)}`, "");
 	if (input.recoveryCount) lines.push(`> ⚠ 有 ${input.recoveryCount} 个跨库操作需要恢复处理`, "");
 
 	if (input.rows.length === 0) {

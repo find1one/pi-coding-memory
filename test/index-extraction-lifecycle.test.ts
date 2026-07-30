@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { initTheme } from "@earendil-works/pi-coding-agent";
 import { createCodingMemoryExtension } from "../extensions/coding-memory/index.ts";
 import { MemoryAssistant } from "../extensions/coding-memory/management/memory-assistant.ts";
 import { createTestMemoryStore } from "./helpers.ts";
@@ -18,11 +19,13 @@ function harness(options: {
 	strongConfirmations?: boolean[];
 	customInputs?: string[][];
 	editorInputs?: string[];
+	captureRenders?: boolean;
 } = {}) {
 	const handlers = new Map<string, (...args: any[]) => any>();
 	const commands = new Map<string, (args: string, ctx: any) => Promise<void>>();
 	const entries: SessionEntry[] = [];
 	const notifications: string[] = [];
+	const renders: string[] = [];
 	const context = {
 		cwd: "/workspace/example", hasUI: true, mode: "tui", model: { provider: "test", id: "test" },
 		modelRegistry: {}, isProjectTrusted: () => true,
@@ -45,7 +48,11 @@ function harness(options: {
 					{ matches: () => false },
 					(value: unknown) => { settled = true; result = value; },
 				);
-				for (const input of options.customInputs?.shift() ?? []) component.handleInput(input);
+				if (options.captureRenders) renders.push(component.render(120).join("\n"));
+				for (const input of options.customInputs?.shift() ?? []) {
+					component.handleInput(input);
+					if (options.captureRenders) renders.push(component.render(120).join("\n"));
+				}
 				if (!settled) throw new Error("Test custom UI did not resolve");
 				return result;
 			},
@@ -58,8 +65,114 @@ function harness(options: {
 		registerEntryRenderer: () => {}, appendEntry: () => {},
 		exec: async () => ({ code: 0, stdout: "main\n", stderr: "" }),
 	};
-	return { handlers, commands, entries, notifications, context, pi };
+	return { handlers, commands, entries, notifications, renders, context, pi };
 }
+
+test("Memory manager navigates home to Extraction history, Job detail, and Candidate then returns by Esc", async (t) => {
+	initTheme("dark");
+	const project = createTestMemoryStore();
+	const app = harness({ captureRenders: true, customInputs: [["\n", "\n", "\n", "\x1b", "\x1b", "\x1b", "\x1b"]] });
+	app.entries.push({
+		type: "message", id: "u-history", parentId: null, timestamp: "2026-07-29T00:00:00.000Z",
+		message: { role: "user", content: "Remember to run tests", timestamp: 1 },
+	});
+	app.entries.push(assistant("a-history", "u-history", "I will remember"));
+	createCodingMemoryExtension({
+		createProjectStore: () => project,
+		createGlobalStore: () => undefined,
+		extract: async () => ({ proposals: [{
+			action: "create", type: "workflow", scope: "project", content: "Run tests before release",
+			evidenceEntryIds: ["u-history"], confidence: 0.9, rationale: "Explicit durable workflow",
+		}], rejects: [] }),
+	})(app.pi as never);
+	t.after(async () => app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context));
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	await app.commands.get("memory")?.("extract current", app.context);
+	await app.commands.get("memory")?.("", app.context);
+
+	assert.ok(app.renders.length > 0, JSON.stringify(app.notifications));
+	assert.match(app.renders[0]!, /最近整理/u);
+	assert.match(app.renders[1]!, /整理历史/u);
+	assert.match(app.renders[2]!, /整理详情/u);
+	assert.match(app.renders[3]!, /待确认记忆/u);
+	assert.match(app.renders[4]!, /整理详情/u);
+	assert.match(app.renders[5]!, /整理历史/u);
+	assert.match(app.renders[6]!, /Memory/u);
+	assert.equal(project.listPendingCandidates().length, 1);
+});
+
+test("Extraction history keeps the Job detail open when its Artifact was deleted", async (t) => {
+	initTheme("dark");
+	const project = createTestMemoryStore();
+	const app = harness({ captureRenders: true, customInputs: [["\n", "\n", "\n", "\x1b", "\x1b", "\x1b"]] });
+	app.entries.push({
+		type: "message", id: "u-missing", parentId: null, timestamp: "2026-07-29T00:00:00.000Z",
+		message: { role: "user", content: "Remember missing artifact", timestamp: 1 },
+	});
+	app.entries.push(assistant("a-missing", "u-missing", "Acknowledged"));
+	createCodingMemoryExtension({
+		createProjectStore: () => project,
+		createGlobalStore: () => undefined,
+		extract: async () => ({ proposals: [{
+			action: "create", type: "workflow", scope: "project", content: "Deleted candidate",
+			evidenceEntryIds: ["u-missing"], confidence: 0.9, rationale: "Explicit request",
+		}], rejects: [] }),
+	})(app.pi as never);
+	t.after(async () => app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context));
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	await app.commands.get("memory")?.("extract current", app.context);
+	project.rejectMemoryCandidate(project.listPendingCandidates()[0]!.id, "test deletion");
+	await app.commands.get("memory")?.("", app.context);
+
+	assert.match(app.renders[2]!, /Artifact 已不存在/u);
+	assert.match(app.renders[3]!, /整理详情/u);
+	assert.equal(app.notifications.includes("Artifact 已不存在"), true);
+});
+
+test("ignored Extraction results expand typed operation metadata without opening an Artifact", async (t) => {
+	initTheme("dark");
+	const project = createTestMemoryStore();
+	const app = harness({ captureRenders: true, customInputs: [["\n", "\n", "\n", "\x1b", "\x1b", "\x1b"]] });
+	app.entries.push({
+		type: "message", id: "u-ignore", parentId: null, timestamp: "2026-07-29T00:00:00.000Z",
+		message: { role: "user", content: "A transient detail", timestamp: 1 },
+	});
+	app.entries.push(assistant("a-ignore", "u-ignore", "Not durable"));
+	createCodingMemoryExtension({
+		createProjectStore: () => project,
+		createGlobalStore: () => undefined,
+		extract: async () => ({ proposals: [{
+			action: "ignore", reason: "Transient conversation detail", evidenceEntryIds: ["u-ignore"],
+		}], rejects: [] }),
+	})(app.pi as never);
+	t.after(async () => app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context));
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	await app.commands.get("memory")?.("extract current", app.context);
+	await app.commands.get("memory")?.("", app.context);
+
+	assert.match(app.renders[2]!, /Ignored/u);
+	assert.match(app.renders[3]!, /Operation.*ignore/su);
+	assert.match(app.renders[3]!, /Evidence Entry IDs/u);
+	assert.equal(app.notifications.includes("Artifact 已不存在"), false);
+});
+
+test("history read failure is redacted and does not block the Memory manager", async (t) => {
+	initTheme("dark");
+	const project = createTestMemoryStore();
+	project.listRecentSessionExtractionJobs = (() => {
+		throw new Error("history unavailable sk-123456789012345678901234");
+	}) as typeof project.listRecentSessionExtractionJobs;
+	const app = harness({ captureRenders: true, customInputs: [["\x1b"]] });
+	createCodingMemoryExtension({ createProjectStore: () => project, createGlobalStore: () => undefined })(app.pi as never);
+	t.after(async () => app.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, app.context));
+	await app.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, app.context);
+	await app.commands.get("memory")?.("", app.context);
+
+	assert.ok(app.renders.length > 0, JSON.stringify(app.notifications));
+	assert.match(app.renders[0]!, /整理历史暂不可用/u);
+	assert.match(app.renders[0]!, /REDACTED/u);
+	assert.doesNotMatch(app.renders[0]!, /sk-123456789/u);
+});
 
 test("Memory Assistant chat leaves the main Session, cursor, and Extraction untouched and resets on reopen", async (t) => {
 	const project = createTestMemoryStore();

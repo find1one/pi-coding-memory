@@ -1,9 +1,12 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Key, Markdown, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
+import { redactLikelySecrets } from "./candidate-consolidator.ts";
 import {
 	candidateReviewMarkdown,
 	extractionDiagnosticMarkdown,
+	extractionHistoryDetailMarkdown,
+	extractionHistoryListMarkdown,
 	managerListMarkdown,
 	queuedCandidateReviewMarkdown,
 	recentSuggestionPickerMarkdown,
@@ -59,7 +62,9 @@ type ManagerPage =
 	| "recovery"
 	| "filter"
 	| "chat"
-	| "help";
+	| "help"
+	| "history"
+	| "history-detail";
 
 interface ManagerState {
 	page: ManagerPage;
@@ -76,6 +81,11 @@ interface ManagerState {
 	replacementFor?: MemoryRecord;
 	replacementIndex: number;
 	budgetIndex: number;
+	historyIndex: number;
+	historyResultIndex: number;
+	selectedHistoryJobId?: string;
+	expandedHistoryResultIndex?: number;
+	detailReturnPage?: "list" | "history-detail";
 }
 
 type ManagerAction =
@@ -427,6 +437,8 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 		pickerIndex: 0,
 		replacementIndex: 0,
 		budgetIndex: 0,
+		historyIndex: 0,
+		historyResultIndex: 0,
 	};
 	const finishReviewQueue = () => {
 		ctx.ui.notify(
@@ -453,6 +465,26 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 		const autoExtractEnabled = store.isAutoExtractEnabled();
 		const tokenBudget = store.getMemoryTokenBudget() as MemoryTokenBudget;
 		const allItems = store.listItems(ctx.sessionManager.getSessionId());
+		let historyError: string | undefined;
+		let history = [] as ReturnType<ScopedMemoryStore["listExtractionHistory"]>;
+		try {
+			history = store.listExtractionHistory(20);
+		} catch (error) {
+			const redacted = redactLikelySecrets(error instanceof Error ? error.message : String(error)) || "读取失败";
+			historyError = [...redacted].slice(0, 160).join("");
+		}
+		if (history.length > 0) {
+			const stableIndex = state.selectedHistoryJobId
+				? history.findIndex((item) => item.job.id === state.selectedHistoryJobId)
+				: -1;
+			state.historyIndex = stableIndex >= 0
+				? stableIndex
+				: Math.min(state.historyIndex, history.length - 1);
+			state.selectedHistoryJobId = history[state.historyIndex]?.job.id;
+		} else {
+			state.historyIndex = 0;
+			state.selectedHistoryJobId = undefined;
+		}
 		const latestJob = store.listRecentExtractionJobs().find((job) =>
 			!options.workflowIdentity ||
 			(job.sessionId === options.workflowIdentity.sessionId && job.branchId === options.workflowIdentity.branchId));
@@ -478,6 +510,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 		const rows = buildManagerRows({
 			items: allItems,
 			candidates: pendingCandidates,
+			history,
 			recoveries,
 			diagnostics,
 			filter: state.filter,
@@ -505,10 +538,21 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 		const action = await ctx.ui.custom<ManagerAction>((tui, theme, keybindings, done) => ({
 			render(width: number) {
 				const selectedRow = rows[selectedIndex];
+				const selectedHistory = history[state.historyIndex];
 				if (state.page === "list" && selectedRow) state.selectedKey = selectedRow.key;
 				let source: string;
 				let footer: string[];
-				if (state.page === "chat") {
+				if (state.page === "history") {
+					source = extractionHistoryListMarkdown(history, state.historyIndex);
+					footer = ["↑↓ 选择 · Enter 查看 · Esc 返回 Memory"];
+				} else if (state.page === "history-detail") {
+					source = extractionHistoryDetailMarkdown(
+						selectedHistory,
+						state.historyResultIndex,
+						state.expandedHistoryResultIndex,
+					);
+					footer = [selectedHistory?.results.length ? "↑↓ 选择 · Enter 打开/展开 · Esc 返回历史" : "Esc 返回历史"];
+				} else if (state.page === "chat") {
 					source = memoryAssistantMarkdown({
 						transcript: assistant?.getTranscript() ?? [],
 						available: Boolean(assistant),
@@ -570,6 +614,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 						filter: state.filter,
 						query: state.query,
 						globalError: store.globalError,
+						historyError,
 						recoveryCount: recoveries.length,
 						totalItemCount: allItems.length,
 					});
@@ -586,6 +631,51 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 				const enter =
 					keybindings.matches?.(data, "tui.select.confirm") || matchesKey(data, Key.enter) || data === "\n";
 				const escapePressed = keybindings.matches?.(data, "tui.select.cancel") || matchesKey(data, Key.escape);
+
+				if (state.page === "history") {
+					if (escapePressed || history.length === 0) state.page = "list";
+					else if (down) state.historyIndex = (state.historyIndex + 1) % history.length;
+					else if (up) state.historyIndex = (state.historyIndex - 1 + history.length) % history.length;
+					else if (enter) {
+						state.page = "history-detail";
+						state.historyResultIndex = 0;
+						state.expandedHistoryResultIndex = undefined;
+					}
+					state.selectedHistoryJobId = history[state.historyIndex]?.job.id;
+					tui.requestRender();
+					return;
+				}
+				if (state.page === "history-detail") {
+					const item = history[state.historyIndex];
+					const count = item?.results.length ?? 0;
+					if (escapePressed || !item) state.page = "history";
+					else if (count > 0 && down) state.historyResultIndex = (state.historyResultIndex + 1) % count;
+					else if (count > 0 && up) state.historyResultIndex = (state.historyResultIndex - 1 + count) % count;
+					else if (count > 0 && enter) {
+						const result = item.results[state.historyResultIndex];
+						if (result?.resultKind === "ignored" || result?.resultKind === "rejected") {
+							state.expandedHistoryResultIndex = state.expandedHistoryResultIndex === state.historyResultIndex
+								? undefined
+								: state.historyResultIndex;
+						} else if (!result?.artifactId || !result.artifactAvailable) {
+							ctx.ui.notify("Artifact 已不存在", "info");
+						} else {
+							const key = result.artifactKind === "candidate"
+								? candidateRowKey({ id: result.artifactId })
+								: result.artifactScope ? `${result.artifactScope}:${result.artifactId}` : undefined;
+							const artifactIndex = key ? rows.findIndex((row) => row.key === key) : -1;
+							if (artifactIndex < 0) ctx.ui.notify("Artifact 已不存在", "info");
+							else {
+								selectedIndex = artifactIndex;
+								state.selectedKey = rows[artifactIndex]!.key;
+								state.detailReturnPage = "history-detail";
+								state.page = result.artifactKind === "candidate" ? "candidate" : "detail";
+							}
+						}
+					}
+					tui.requestRender();
+					return;
+				}
 
 				if (state.page === "chat") {
 					if (escapePressed) state.page = "list";
@@ -729,7 +819,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 				if (state.page === "candidate") {
 					const row = rows[selectedIndex];
 					const candidate = row?.kind === "candidate" ? row.candidate : undefined;
-					if (escapePressed || !candidate) state.page = "list";
+					if (escapePressed || !candidate) state.page = state.detailReturnPage ?? "list";
 					else {
 						const actions = ["accept", "edit", "scope", "type", "ignore", "return"] as const;
 						if (down) actionIndex = (actionIndex + 1) % actions.length;
@@ -744,7 +834,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 							else if (selectedAction === "type") done({ type: "changeCandidateType", candidate });
 							else if (selectedAction === "ignore")
 								done({ type: "ignoreCandidate", candidate, fromQueue: false });
-							else state.page = "list";
+							else state.page = state.detailReturnPage ?? "list";
 						}
 					}
 					tui.requestRender();
@@ -753,14 +843,14 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 				if (state.page === "detail") {
 					const row = rows[selectedIndex];
 					const item = row?.kind === "memory" ? row.item : undefined;
-					if (escapePressed || !item) state.page = "list";
+					if (escapePressed || !item) state.page = state.detailReturnPage ?? "list";
 					else {
 						const actions = detailActions(item.memory, showAdvancedDetails);
 						if (down) actionIndex = (actionIndex + 1) % actions.length;
 						else if (up) actionIndex = (actionIndex - 1 + actions.length) % actions.length;
 						else if (enter) {
 							const selectedAction = actions[actionIndex];
-							if (selectedAction === "返回列表") state.page = "list";
+							if (selectedAction === "返回列表") state.page = state.detailReturnPage ?? "list";
 							else if (selectedAction === "编辑内容") done({ type: "edit", memory: item.memory });
 							else if (selectedAction === "固定记忆" || selectedAction === "取消固定")
 								done({ type: "pin", memory: item.memory });
@@ -791,6 +881,7 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 				else if (up && rows.length > 0) selectedIndex = (selectedIndex - 1 + rows.length) % rows.length;
 				else if (enter && rows[selectedIndex]) {
 					const row = rows[selectedIndex]!;
+					if (row.kind === "memory" || row.kind === "candidate") state.detailReturnPage = "list";
 					state.page =
 						row.kind === "memory"
 							? "detail"
@@ -798,7 +889,15 @@ export async function showMemoryManager(options: MemoryManagerOptions): Promise<
 								? "candidate"
 								: row.kind === "recovery"
 									? "recovery"
-									: "diagnostic";
+									: row.kind === "history"
+										? "history"
+										: "diagnostic";
+					if (row.kind === "history") {
+						state.historyIndex = 0;
+						state.selectedHistoryJobId = history[0]?.job.id;
+						state.historyResultIndex = 0;
+						state.expandedHistoryResultIndex = undefined;
+					}
 				} else if (data.toLocaleLowerCase() === "r") {
 					const candidateIndex = rows.findIndex((row) => row.kind === "candidate");
 					if (candidateIndex >= 0) {
