@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { findLikelySecrets } from "../candidate-consolidator.ts";
 import {
 	IGNORED_MEMORY_DECISION_CODES,
@@ -7,6 +8,7 @@ import {
 	type RejectedMemoryDecisionCode,
 } from "../domain/memory-decision.ts";
 import { isMemoryType, type MemoryScope, type MemoryType } from "../memory-store.ts";
+import type { ArtifactSnapshot } from "../management/memory-change-set.ts";
 import type { ScopedMemoryStore } from "../scoped-memory-store.ts";
 import { extractionProposalFingerprint } from "../storage/extraction-store.ts";
 import {
@@ -59,6 +61,47 @@ export interface HistoryResultRecoveryDraft {
 	readonly type: MemoryType;
 	readonly scope: MemoryScope;
 	readonly rationale: string;
+}
+
+function canonicalSnapshotValue(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(canonicalSnapshotValue);
+	if (value !== null && typeof value === "object") {
+		return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+			.filter(([, item]) => item !== undefined)
+			.sort(([left], [right]) => left.localeCompare(right))
+			.map(([key, item]) => [key, canonicalSnapshotValue(item)]));
+	}
+	return value;
+}
+
+function immutableValue<T>(value: T): T {
+	if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+		for (const nested of Object.values(value)) immutableValue(nested);
+		Object.freeze(value);
+	}
+	return value;
+}
+
+export function buildHistoryResultSnapshot(source: HistoryResultRecoverySource): ArtifactSnapshot {
+	validateRecoverySource(source);
+	const proposal = immutableProposal(source.proposal);
+	const value = immutableValue(canonicalSnapshotValue({
+		jobId: source.jobId,
+		operationId: source.operationId,
+		proposalIndex: source.proposalIndex,
+		proposalFingerprint: source.proposalFingerprint,
+		resultKind: source.resultKind,
+		decisionCode: source.decisionCode ?? null,
+		recoverability: source.recoverability,
+		proposal: proposal ?? null,
+	}) as Record<string, unknown>);
+	return immutableValue({
+		artifactKind: "history-result",
+		artifactId: `history-result:${source.jobId}:${source.operationId}`,
+		version: source.proposalIndex,
+		hash: createHash("sha256").update(JSON.stringify(value)).digest("hex"),
+		value,
+	});
 }
 
 function immutableProposal(value: RecoverableHistoryProposal | undefined): RecoverableHistoryProposal | undefined {

@@ -161,6 +161,10 @@ export class ScopedMemoryStore {
 		return this.project.createManagedMemoryCandidate(input);
 	}
 
+	createRecoveredHistoryCandidate(input: Parameters<MemoryStore["createRecoveredHistoryCandidate"]>[0]): MemoryCandidate {
+		return this.project.createRecoveredHistoryCandidate(input);
+	}
+
 	getMemoryCandidate(id: string): MemoryCandidate | undefined {
 		return this.project.getMemoryCandidate(id);
 	}

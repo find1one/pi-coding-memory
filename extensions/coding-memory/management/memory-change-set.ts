@@ -29,6 +29,16 @@ interface ProposeCandidateOperation {
 	readonly source: MemorySource;
 }
 
+export interface RecoverHistoryResultOperation {
+	readonly kind: "recover-history-result";
+	readonly jobId: string;
+	readonly operationId: string;
+	readonly proposalFingerprint: string;
+	readonly content: string;
+	readonly type: MemoryType;
+	readonly scope: MemoryScope;
+}
+
 interface ScopedMemoryTarget {
 	readonly scope: MemoryScope;
 	readonly memoryId: string;
@@ -37,6 +47,7 @@ interface ScopedMemoryTarget {
 export type MemoryManagementOperation =
 	| CreateMemoryOperation
 	| ProposeCandidateOperation
+	| RecoverHistoryResultOperation
 	| (ScopedMemoryTarget & { readonly kind: "edit-memory"; readonly content: string })
 	| (ScopedMemoryTarget & { readonly kind: "set-pinned"; readonly pinned: boolean })
 	| (ScopedMemoryTarget & { readonly kind: "set-status"; readonly status: "active" | "disabled" })
@@ -65,7 +76,7 @@ export interface CandidatePatch {
 }
 
 export interface ArtifactSnapshot {
-	readonly artifactKind: "memory" | "candidate" | "capsule";
+	readonly artifactKind: "memory" | "candidate" | "capsule" | "history-result";
 	readonly artifactId: string;
 	readonly scope?: MemoryScope;
 	readonly version: number;
@@ -83,6 +94,7 @@ export interface MemoryOperationPreview {
 const OPERATION_KEYS: Readonly<Record<MemoryManagementOperation["kind"], readonly string[]>> = {
 	"create-memory": ["kind", "scope", "type", "content", "branch", "keywords", "pinned", "source"],
 	"propose-candidate": ["kind", "scope", "type", "content", "rationale", "source"],
+	"recover-history-result": ["kind", "jobId", "operationId", "proposalFingerprint", "content", "type", "scope"],
 	"edit-memory": ["kind", "scope", "memoryId", "content"],
 	"set-pinned": ["kind", "scope", "memoryId", "pinned"],
 	"set-status": ["kind", "scope", "memoryId", "status"],
@@ -203,6 +215,17 @@ export function parseMemoryManagementOperation(input: unknown): MemoryManagement
 				kind, scope: scope(value.scope), type: memoryType(value.type),
 				content: requiredString(value.content, "Candidate content"),
 				rationale: requiredString(value.rationale, "Candidate rationale"), source: source(value.source),
+			};
+			break;
+		case "recover-history-result":
+			result = {
+				kind,
+				jobId: requiredString(value.jobId, "Extraction Job ID"),
+				operationId: requiredString(value.operationId, "Extraction operation ID"),
+				proposalFingerprint: requiredString(value.proposalFingerprint, "Proposal fingerprint"),
+				content: requiredString(value.content, "Candidate content"),
+				type: memoryType(value.type),
+				scope: scope(value.scope),
 			};
 			break;
 		case "edit-memory": result = { kind, ...scopedTarget(), content: requiredString(value.content, "Memory content") }; break;
@@ -359,6 +382,7 @@ export function classifyMemoryChangeRisk(
 	if (operations.length > 1) return "strong";
 	const operation = operations[0];
 	if (!operation) throw new TypeError("Risk classification requires at least one operation");
+	if (operation.kind === "recover-history-result") return "normal";
 	if ("scope" in operation && operation.scope === "global") return "strong";
 	if ("patch" in operation && operation.patch?.proposedScope === "global") return "strong";
 	if (snapshots.some((item) => item.scope === "global")) return "strong";
@@ -387,6 +411,7 @@ function summaryFor(operation: MemoryManagementOperation): string {
 	switch (operation.kind) {
 		case "create-memory": return `Create ${operation.scope} memory`;
 		case "propose-candidate": return `Propose ${operation.scope} Candidate`;
+		case "recover-history-result": return `Recover Ignored/Rejected result as ${operation.scope} Candidate`;
 		case "edit-memory": return `Edit memory ${operation.memoryId}`;
 		case "set-pinned": return `${operation.pinned ? "Pin" : "Unpin"} memory ${operation.memoryId}`;
 		case "set-status": return `${operation.status === "active" ? "Reactivate" : "Deactivate"} memory ${operation.memoryId}`;
@@ -414,6 +439,9 @@ export function buildOperationPreview(
 			break;
 		case "propose-candidate":
 			after = { proposedScope: operation.scope, proposedType: operation.type, content: operation.content, rationale: operation.rationale, status: "pending" };
+			break;
+		case "recover-history-result":
+			after = { proposedScope: operation.scope, proposedType: operation.type, content: operation.content, status: "pending" };
 			break;
 		case "edit-memory": after = before ? { ...before.value, content: operation.content } : { content: operation.content }; break;
 		case "set-pinned": after = before ? { ...before.value, pinned: operation.pinned } : { pinned: operation.pinned }; break;

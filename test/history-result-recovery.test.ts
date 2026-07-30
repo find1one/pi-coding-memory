@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import {
+	buildHistoryResultSnapshot,
 	buildHistoryResultRecoveryDraft,
 	HistoryResultRecoveryError,
 	resolveHistoryResultRecovery,
@@ -68,6 +69,26 @@ test("project-state Ignore becomes an immutable direct Candidate draft", (t) => 
 	assert.equal(Object.isFrozen(source.proposal), true);
 	assert.equal(Object.isFrozen(draft), true);
 	assertRecoveryError("invalid-edits", () => buildHistoryResultRecoveryDraft(source, { content: "override" }));
+});
+
+test("history recovery snapshots cover only immutable safe source state", (t) => {
+	const value = createHistoryResultFixture({
+		resultKind: "ignored",
+		decisionCode: "project-state",
+		proposal: {
+			action: "create", type: "project_state", scope: "project", content: "Nebula uses FastAPI",
+			evidenceEntryIds: ["entry-1"], confidence: 0.9, rationale: "project state",
+		},
+	});
+	t.after(value.close);
+	const source = resolveHistoryResultRecovery(value.store, value.jobId, value.operationId);
+	const snapshot = buildHistoryResultSnapshot(source);
+	assert.equal(snapshot.artifactKind, "history-result");
+	assert.equal(snapshot.artifactId, `history-result:${value.jobId}:${value.operationId}`);
+	assert.match(snapshot.hash, /^[a-f0-9]{64}$/u);
+	assert.equal(Object.isFrozen(snapshot.value), true);
+	assert.equal(JSON.stringify(snapshot).includes("entry-1"), false);
+	assert.notEqual(snapshot.hash, buildHistoryResultSnapshot({ ...source, recoverability: "rebuild-candidate" }).hash);
 });
 
 test("draft builder rejects forged direct, cross-family, and arbitrary decision sources", (t) => {
